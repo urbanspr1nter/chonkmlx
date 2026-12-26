@@ -1,0 +1,450 @@
+diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
+index 397fb6b..26886eb 100644
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -62,6 +62,19 @@ std::string write_signature(
+     const std::vector<std::string>& attributes,
+     const std::vector<std::tuple<bool, bool, bool>>& shape_infos,
+     bool atomic_outputs) {
++  bool fuse_wait = source.find("__MLX_WAIT_FUSION__") != std::string::npos;
++  auto attrs = attributes;
++  bool has_tid_attr = false;
++  for (const auto& a : attrs) {
++    if (a.find("thread_index_in_threadgroup") != std::string::npos) {
++      has_tid_attr = true;
++      break;
++    }
++  }
++  if (fuse_wait && !has_tid_attr) {
++    attrs.push_back("  uint __mlx_wait_tid [[thread_index_in_threadgroup]]");
++  }
++  const char* wait_tid = has_tid_attr ? "thread_index_in_threadgroup" : "__mlx_wait_tid";
+   std::string kernel_source;
+   kernel_source.reserve(header.size() + source.size() + 16384);
+   kernel_source += header;
+@@ -153,8 +166,8 @@ std::string write_signature(
+     kernel_source += " [[buffer(";
+     kernel_source += std::to_string(index);
+     kernel_source += ")]]";
+-    if (index < inputs.size() + output_names.size() - 1 ||
+-        attributes.size() > 0) {
++    if (fuse_wait || index < inputs.size() + output_names.size() - 1 ||
++        attrs.size() > 0) {
+       kernel_source += ",\n";
+     } else {
+       kernel_source += ") {\n";
+@@ -162,16 +175,61 @@ std::string write_signature(
+     index++;
+   }
+ 
++  if (fuse_wait) {
++    kernel_source += "  device volatile coherent(system) uint* __mlx_fence [[buffer(";
++    kernel_source += std::to_string(index);
++    kernel_source += ")]],\n";
++    index++;
++    kernel_source += "  constant uint& __mlx_fence_value [[buffer(";
++    kernel_source += std::to_string(index);
++    kernel_source += ")]]";
++    if (attrs.empty()) {
++      kernel_source += ") {\n";
++    } else {
++      kernel_source += ",\n";
++    }
++  }
+   index = 0;
+-  for (const auto& attr : attributes) {
++  for (const auto& attr : attrs) {
+     kernel_source += attr;
+-    if (index < attributes.size() - 1) {
++    if (index < attrs.size() - 1) {
+       kernel_source += ",\n";
+     } else {
+       kernel_source += ") {\n";
+     }
+     index++;
+   }
++  if (fuse_wait) {
++    kernel_source += R"MLX_WAIT(
++  if (__mlx_fence_value > 0u) {
++    if (WAIT_TID == 0u) {
++      while (true) {
++        metal::atomic_thread_fence(
++            metal::mem_flags::mem_device,
++            metal::memory_order_seq_cst,
++            metal::thread_scope_system);
++        if (__mlx_fence[0] >= __mlx_fence_value) {
++          break;
++        }
++      }
++    }
++    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    while (true) {
++      metal::atomic_thread_fence(
++          metal::mem_flags::mem_device,
++          metal::memory_order_seq_cst,
++          metal::thread_scope_system);
++      if (__mlx_fence[0] >= __mlx_fence_value) {
++        break;
++      }
++    }
++  }
++)MLX_WAIT";
++    size_t pos = kernel_source.rfind("WAIT_TID");
++    if (pos != std::string::npos) {
++      kernel_source.replace(pos, 8, wait_tid);
++    }
++  }
+   kernel_source += source;
+   kernel_source += "\n}\n";
+   return kernel_source;
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 06162a9..148b104 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -19,6 +19,26 @@ void CustomKernel::eval_gpu(
+ 
+   auto& s = stream();
+ 
++  auto& compute_encoder = metal::get_command_encoder(s);
++  const auto [tx0, ty0, tz0] = threadgroup_;
++  const auto [gx0, gy0, gz0] = grid_;
++  bool single_threadgroup = (gx0 <= tx0 && gy0 <= ty0 && gz0 <= tz0);
++  const bool supports_wait =
++      source_.find("__MLX_WAIT_FUSION__") != std::string::npos;
++  metal::CommandEncoder::PendingFenceWait pending_wait;
++  bool has_pending_wait = false;
++  if (!supports_wait) {
++    compute_encoder.flush_pending_fence_wait();
++  } else if (compute_encoder.pending_fence_wait.has_value()) {
++    if (single_threadgroup) {
++      pending_wait = std::move(*compute_encoder.pending_fence_wait);
++      compute_encoder.pending_fence_wait.reset();
++      has_pending_wait = true;
++    } else {
++      compute_encoder.flush_pending_fence_wait();
++    }
++  }
++
+   std::vector<array> copies;
+ 
+   for (auto& out : outputs) {
+@@ -49,10 +69,23 @@ void CustomKernel::eval_gpu(
+ 
+   std::string lib_name =
+       fmt::format("{}_{:x}_{}", name_, source_hash_, compile_options_);
++  static const std::string wait_preamble = R"METAL(
++#pragma METAL internals : enable
++#ifndef __METAL_MEMORY_SCOPE_SYSTEM__
++#define __METAL_MEMORY_SCOPE_SYSTEM__ 3
++#endif
++namespace metal {
++constexpr constant metal::thread_scope thread_scope_system =
++    static_cast<thread_scope>(__METAL_MEMORY_SCOPE_SYSTEM__);
++}
++#include <metal_atomic>
++)METAL";
+   auto lib = d.get_library(
+-      lib_name, compile_options_, [this] { return metal::utils() + source_; });
++      lib_name, compile_options_, [this, supports_wait] {
++        return (supports_wait ? wait_preamble : std::string()) +
++            metal::utils() + source_;
++      });
+   auto kernel = d.get_kernel(name_, lib);
+-  auto& compute_encoder = metal::get_command_encoder(s);
+   compute_encoder.set_compute_pipeline_state(kernel);
+   int index = 0;
+   for (int i = 0; i < checked_inputs.size(); i++) {
+@@ -81,6 +114,31 @@ void CustomKernel::eval_gpu(
+     index++;
+   }
+ 
++  if (supports_wait) {
++    if (has_pending_wait) {
++      compute_encoder.register_output_array(*pending_wait.target);
++    }
++    MTL::Buffer* wait_buffer = nullptr;
++    uint32_t wait_value = 0;
++    if (has_pending_wait) {
++      wait_buffer = pending_wait.buffer;
++      wait_value = pending_wait.value;
++    } else if (!checked_inputs.empty()) {
++      wait_buffer = static_cast<MTL::Buffer*>(checked_inputs[0].buffer().ptr());
++    } else if (!outputs.empty()) {
++      wait_buffer = static_cast<MTL::Buffer*>(outputs[0].buffer().ptr());
++    }
++    compute_encoder.set_buffer(wait_buffer, index);
++    index++;
++    compute_encoder.set_bytes(wait_value, index);
++    index++;
++    if (has_pending_wait && pending_wait.owner) {
++      auto owner = std::move(pending_wait.owner);
++      compute_encoder.get_command_buffer()->addCompletedHandler(
++          [owner = std::move(owner)](MTL::CommandBuffer* cbuf) {});
++    }
++  }
++
+   const auto [tx, ty, tz] = threadgroup_;
+   auto tg_size = tx * ty * tz;
+   auto max_tg_size = kernel->maxTotalThreadsPerThreadgroup();
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index d837043..e533741 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -95,6 +95,14 @@ class MLX_API CommandEncoder {
+   }
+ 
+   void barrier();
++  struct PendingFenceWait {
++    MTL::Buffer* buffer = nullptr;
++    uint32_t value = 0;
++    std::shared_ptr<void> owner;
++    std::optional<array> target;
++  };
++  std::optional<PendingFenceWait> pending_fence_wait;
++  void flush_pending_fence_wait();
+   void end_encoding(bool wait_in_flight = false);
+   void wait_event(Event event, uint64_t value);
+   void signal_event(Event event, uint64_t value);
+diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
+index 16fcab7..7ab5b83 100644
+--- a/mlx/backend/metal/eval.cpp
++++ b/mlx/backend/metal/eval.cpp
+@@ -1,5 +1,6 @@
+ // Copyright © 2023-2024 Apple Inc.
+ #include <memory>
++#include <cstring>
+ 
+ #include "mlx/backend/gpu/eval.h"
+ #include "mlx/backend/metal/device.h"
+@@ -30,6 +31,9 @@ void eval(array& arr, bool needs_fence) {
+   auto pool = metal::new_scoped_memory_pool();
+   auto s = arr.primitive().stream();
+   auto& encoder = metal::get_command_encoder(s);
++  if (std::strcmp(arr.primitive().name(), "CustomKernel") != 0) {
++    encoder.flush_pending_fence_wait();
++  }
+   auto* command_buffer = encoder.get_command_buffer();
+ 
+   auto outputs = arr.outputs();
+@@ -94,6 +98,7 @@ void eval(array& arr, bool needs_fence) {
+ void finalize(Stream s) {
+   auto pool = metal::new_scoped_memory_pool();
+   auto& encoder = metal::get_command_encoder(s);
++  encoder.flush_pending_fence_wait();
+   auto* cb = encoder.get_command_buffer();
+   encoder.end_encoding();
+   encoder.commit();
+diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
+index b371434..d4eba2f 100644
+--- a/mlx/backend/metal/fence.cpp
++++ b/mlx/backend/metal/fence.cpp
+@@ -57,32 +57,21 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+   if (stream.device == Device::cpu) {
+     scheduler::enqueue(stream, [fence_ = fence_, value]() mutable {
+       auto& f = *static_cast<FenceImpl*>(fence_.get());
+-      while (f.cpu_value()[0] < value) {
++      auto* cv = f.cpu_value();
++      while (std::atomic_load_explicit(cv, std::memory_order_acquire) < value) {
+       }
+     });
+     return;
+   }
+ 
+-  auto& d = metal::device(stream.device);
+   auto& compute_encoder = metal::get_command_encoder(stream);
+-  auto kernel = d.get_kernel("fence_wait");
+-
+-  compute_encoder.end_encoding();
+-
+-  // Register outputs to ensure that no kernels which depends on the
+-  // output starts before this one is done
+-  compute_encoder.register_output_array(x);
+-
+-  MTL::Size kernel_dims = MTL::Size(1, 1, 1);
+-  compute_encoder.set_compute_pipeline_state(kernel);
+-
+-  compute_encoder.set_buffer(f.buffer(), 0);
+-  compute_encoder.set_bytes(value, 1);
+-  compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
+-  compute_encoder.end_encoding(true);
+-
+-  compute_encoder.get_command_buffer()->addCompletedHandler(
+-      [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
++  compute_encoder.flush_pending_fence_wait();
++  metal::CommandEncoder::PendingFenceWait pending;
++  pending.buffer = f.buffer();
++  pending.value = value;
++  pending.owner = fence_;
++  pending.target = x;
++  compute_encoder.pending_fence_wait = std::move(pending);
+ }
+ 
+ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
+@@ -106,34 +95,113 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
+   auto& d = metal::device(stream.device);
+   auto& compute_encoder = metal::get_command_encoder(stream);
+ 
+-  // Launch input visibility kernels
+-  if (cross_device) {
+-    auto kernel = d.get_kernel("input_coherent");
+-    uint32_t nthreads = (x.data_size() * x.itemsize() + sizeof(uint32_t) - 1) /
+-        sizeof(uint32_t);
+-    MTL::Size group_dims = MTL::Size(1024, 1, 1);
+-    MTL::Size grid_dims = MTL::Size((nthreads + 1024 - 1) / 1024, 1, 1);
+-    compute_encoder.set_compute_pipeline_state(kernel);
++  uint32_t nthreads = (x.data_size() * x.itemsize() + sizeof(uint32_t) - 1) /
++      sizeof(uint32_t);
++  if (cross_device && nthreads <= 8192 && (nthreads & 3u) == 0) {
++    // Fused coherent input touch + timestamp update in one threadgroup.
++    static std::string source = R"METAL(
++#pragma METAL internals : enable
++#ifndef __METAL_MEMORY_SCOPE_SYSTEM__
++#define __METAL_MEMORY_SCOPE_SYSTEM__ 3
++#endif
++namespace metal {
++constexpr constant metal::thread_scope thread_scope_system =
++    static_cast<thread_scope>(__METAL_MEMORY_SCOPE_SYSTEM__);
++}
++#include <metal_stdlib>
++#include <metal_atomic>
++using namespace metal;
++[[kernel]] void coherent_update(
++    volatile coherent(system) device uint* input [[buffer(0)]],
++    constant uint& size [[buffer(1)]],
++    volatile coherent(system) device uint* timestamp [[buffer(2)]],
++    constant uint& value [[buffer(3)]],
++    constant uint& stride [[buffer(4)]],
++    uint tid [[thread_index_in_threadgroup]]) {
++  const volatile coherent(system) device uint4* in4 =
++      reinterpret_cast<const volatile coherent(system) device uint4*>(input);
++  volatile coherent(system) device uint4* out4 =
++      reinterpret_cast<volatile coherent(system) device uint4*>(input);
++  if (tid < size) {
++    for (uint i = tid; i < size; i += stride) {
++      out4[i] = in4[i];
++    }
++    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_system);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (tid == 0) {
++    timestamp[0] = value;
++    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_system);
++  }
++}
++)METAL";
++    static metal::Device* cached_dev = nullptr;
++    static MTL::ComputePipelineState* fused_kernel = nullptr;
++    if (cached_dev != &d) {
++      auto lib = d.get_library("chonkmlx_coherent_update", []() { return source; });
++      fused_kernel = d.get_kernel("coherent_update", lib);
++      cached_dev = &d;
++    }
++    compute_encoder.set_compute_pipeline_state(fused_kernel);
+     compute_encoder.set_input_array(x, 0);
+-    compute_encoder.set_bytes(nthreads, 1);
++    compute_encoder.set_bytes(nthreads >> 2, 1);
++    compute_encoder.set_buffer(f.buffer(), 2);
++    compute_encoder.set_bytes(f.count, 3);
++    static uint32_t group_threads = []() { const char* e = std::getenv("NEMO_FENCE_THREADS"); uint32_t v = e ? (uint32_t)std::atoi(e) : 1024; if (v < 32 || v > 1024) v = 1024; return v; }();
++    compute_encoder.set_bytes(group_threads, 4);
++    MTL::Size group_dims = MTL::Size(group_threads, 1, 1);
++    MTL::Size grid_dims = MTL::Size(1, 1, 1);
+     compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
++  } else {
++    // Original fallback for large arrays / no cross-device
++    if (cross_device) {
++      auto kernel = d.get_kernel("input_coherent");
++      MTL::Size group_dims = MTL::Size(1024, 1, 1);
++      MTL::Size grid_dims = MTL::Size((nthreads + 1024 - 1) / 1024, 1, 1);
++      compute_encoder.set_compute_pipeline_state(kernel);
++      compute_encoder.set_input_array(x, 0);
++      compute_encoder.set_bytes(nthreads, 1);
++      compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
++    }
++    compute_encoder.barrier();
++    auto kernel = d.get_kernel("fence_update");
++    MTL::Size kernel_dims = MTL::Size(1, 1, 1);
++    compute_encoder.set_compute_pipeline_state(kernel);
++    compute_encoder.set_buffer(f.buffer(), 0);
++    compute_encoder.set_bytes(f.count, 1);
++    compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
+   }
+ 
+-  // Barrier on previous kernels
+-  compute_encoder.barrier();
+-
+-  // Launch value update kernel
+-  auto kernel = d.get_kernel("fence_update");
+-  MTL::Size kernel_dims = MTL::Size(1, 1, 1);
+-  compute_encoder.set_compute_pipeline_state(kernel);
+-
+-  compute_encoder.set_buffer(f.buffer(), 0);
+-  compute_encoder.set_bytes(f.count, 1);
+-  compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
+-
+   compute_encoder.get_command_buffer()->addCompletedHandler(
+       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
+   return f.count;
+ }
+ 
++
++void metal::CommandEncoder::flush_pending_fence_wait() {
++  if (!pending_fence_wait.has_value()) {
++    return;
++  }
++  auto pending = std::move(*pending_fence_wait);
++  pending_fence_wait.reset();
++  auto& d = device_;
++  static metal::Device* cached_wait_dev = nullptr;
++  static MTL::ComputePipelineState* wait_kernel = nullptr;
++  if (cached_wait_dev != &d) {
++    wait_kernel = d.get_kernel("fence_wait");
++    cached_wait_dev = &d;
++  }
++  register_output_array(*pending.target);
++  MTL::Size kernel_dims = MTL::Size(1, 1, 1);
++  set_compute_pipeline_state(wait_kernel);
++  set_buffer(pending.buffer, 0);
++  set_bytes(pending.value, 1);
++  dispatch_threads(kernel_dims, kernel_dims);
++  auto owner = std::move(pending.owner);
++  if (owner) {
++    get_command_buffer()->addCompletedHandler(
++        [owner = std::move(owner)](MTL::CommandBuffer* cbuf) {});
++  }
++}
++
+ } // namespace mlx::core
+diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
+index ee7e740..135d5e9 100644
+--- a/mlx/scheduler.cpp
++++ b/mlx/scheduler.cpp
+@@ -62,19 +62,23 @@ struct StreamThread {
+   }
+ 
+   void thread_fn() {
++    std::vector<std::function<void()>> tasks;
+     while (true) {
+-      std::function<void()> task;
+       {
+         std::unique_lock<std::mutex> lk(mtx);
+         cond.wait(lk, [this] { return !this->q.empty() || this->stop; });
+         if (q.empty() && stop) {
+           return;
+         }
+-        task = std::move(q.front());
+-        q.pop();
++        while (!q.empty()) {
++          tasks.emplace_back(std::move(q.front()));
++          q.pop();
++        }
+       }
+-
+-      task();
++      for (auto& task : tasks) {
++        task();
++      }
++      tasks.clear();
+     }
+   }
+ 

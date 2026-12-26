@@ -1,0 +1,17 @@
+# local artifacts / models
+models/
+*.gguf
+*.safetensors
+build/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+benchmarks/results/
+# local secrets / environment files
+.env
+*.env
+!*.env.example
+*.key
+*.pem
+

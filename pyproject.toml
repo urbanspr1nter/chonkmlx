@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chonkmlx"
+version = "0.1.0"
+description = "ChonkMLX: Fast MLX/Metal inference engine for Mistral 5 Nano (NemoChonk 95B-A7B)"
+authors = [{name = "Roger Ngo"}]
+license = {text = "Apache-2.0"}
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+]
+requires-python = ">=3.10"
+dependencies = [
+  # Pinned to the tested Apple Silicon stack (see scripts/check_runtime.py
+  # and README "Pinned/tested runtime"); MLX 0.33.0 is patched with
+  # scripts/mlx_0.33_fence_fast_synch.patch.
+  "mlx==0.33.0",
+  "numpy==2.5.5",
+  "pillow==13.0.0",
+  "opencv-python-headless==5.1.0.95",
+  "mistral_common==2.0.0rc1",
+]
+
+[project.scripts]
+chonkmlx = "chonkmlx.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["chonkmlx*"]

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 Roger Ngo
+# ChonkMLX launcher: auto-creates a Python venv, installs the engine, and runs it.
+#
+# By default the environment lives in ~/.chonkmlx/venv. Override with:
+#   CHONKMLX_HOME=/path/to/home  (venv is $CHONKMLX_HOME/venv)
+#   CHONKMLX_VENV=/path/to/venv  (explicit venv path; e.g. reuse an existing one)
+#
+# Examples:
+#   ./scripts/chonkmlx serve -m /path/to/converted --max-model-len 1048576
+#   ./scripts/chonkmlx generate -m /path/to/converted --chat --prompt "Hello"
+#   ./scripts/chonkmlx convert --hf-dir /path/to/hf --out-dir /path/to/converted
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$PATH"
+
+# Resolve the repo root even when this script is invoked through a symlink.
+if command -v python3 >/dev/null 2>&1; then
+  ROOT="${CHONKMLX_ROOT:-$(python3 -c 'import os, sys; p=os.path.realpath(sys.argv[1]); d=os.path.dirname(p); print(os.path.dirname(d) if os.path.basename(d)=="scripts" else d)' "$0")}"
+else
+  ROOT="${CHONKMLX_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+fi
+
+HOME_DIR="${CHONKMLX_HOME:-$HOME/.chonkmlx}"
+VENV="${CHONKMLX_VENV:-$HOME_DIR/venv}"
+PY="$VENV/bin/python"
+
+if [ ! -f "$ROOT/pyproject.toml" ]; then
+  echo "chonkmlx: cannot find pyproject.toml at $ROOT" >&2
+  exit 1
+fi
+
+if [ ! -x "$PY" ]; then
+  mkdir -p "$(dirname "$VENV")"
+  if command -v uv >/dev/null 2>&1; then
+    echo "[chonkmlx] creating venv at $VENV (uv, Python 3.12)..." >&2
+    uv python install 3.12 >/dev/null 2>&1 || true
+    uv venv "$VENV" --python 3.12 >&2
+  else
+    # Use an existing Python >= 3.10 if available; otherwise bootstrap uv.
+    if command -v python3 >/dev/null 2>&1 && \
+       python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+      echo "[chonkmlx] creating venv at $VENV (python3 -m venv)..." >&2
+      python3 -m venv "$VENV"
+    else
+      echo "[chonkmlx] installing uv to obtain Python >= 3.10..." >&2
+      curl -LsSf https://astral.sh/uv/install.sh | sh >&2
+      export PATH="$HOME/.local/bin:$PATH"
+      uv python install 3.12 >/dev/null 2>&1 || true
+      uv venv "$VENV" --python 3.12 >&2
+    fi
+  fi
+  [ -x "$PY" ] || { echo "chonkmlx: failed to create venv at $VENV" >&2; exit 1; }
+fi
+
+PYPROJECT_HASH="$("$PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$ROOT/pyproject.toml")"
+STAMP="$VENV/.chonkmlx-installed"
+NEED_INSTALL=0
+if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP" 2>/dev/null || true)" != "$PYPROJECT_HASH" ]; then
+  NEED_INSTALL=1
+fi
+if [ "$NEED_INSTALL" -eq 0 ] && ! "$PY" -c 'import chonkmlx.cli' >/dev/null 2>&1; then
+  NEED_INSTALL=1
+fi
+
+if [ "$NEED_INSTALL" -eq 1 ]; then
+  echo "[chonkmlx] installing engine into $VENV (first run / dependency change)..." >&2
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$PY" -e "$ROOT" >&2
+  else
+    "$PY" -m pip install --upgrade pip >&2
+    "$PY" -m pip install -e "$ROOT" >&2
+  fi
+  printf '%s\n' "$PYPROJECT_HASH" > "$STAMP"
+fi
+
+if [ "${1:-}" = "tp2" ]; then
+  shift
+  HOSTFILE="${CHONKMLX_HOSTFILE:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --hostfile)
+        [ $# -ge 2 ] || { echo "chonkmlx tp2: --hostfile needs a path" >&2; exit 2; }
+        HOSTFILE="$2"; shift 2 ;;
+      --hostfile=*)
+        HOSTFILE="${1#--hostfile=}"; shift ;;
+      *)
+        break ;;
+    esac
+  done
+  if [ -z "$HOSTFILE" ]; then
+    for cand in "$HOME/.chonkmlx/hostfile_jaccl.json" "/tmp/hostfile_jaccl.json"; do
+      if [ -f "$cand" ]; then HOSTFILE="$cand"; break; fi
+    done
+  fi
+  if [ -z "$HOSTFILE" ] || [ ! -f "$HOSTFILE" ]; then
+    echo "chonkmlx tp2: hostfile not found; pass --hostfile PATH" >&2
+    exit 1
+  fi
+  LAUNCHER="$VENV/bin/mlx.launch"
+  if [ ! -x "$LAUNCHER" ]; then
+    echo "chonkmlx tp2: mlx.launch not found at $LAUNCHER" >&2
+    exit 1
+  fi
+  env_args=()
+  for name in $(compgen -e | grep '^CHONKMLX_' || true); do
+    env_args+=(--env "$name=${!name}")
+  done
+  exec "$LAUNCHER" --hostfile "$HOSTFILE" --python "$PY" --cwd "$ROOT" \
+    "${env_args[@]}" -m "${CHONKMLX_MODULE:-chonkmlx.cli}" "$@"
+fi
+
+exec "$PY" -m "${CHONKMLX_MODULE:-chonkmlx.cli}" "$@"
