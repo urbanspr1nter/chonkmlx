@@ -1823,6 +1823,9 @@ _DSA_TOPK_COOP_SRC = r"""
   threadgroup uint flags[256];
   threadgroup uint slots[256];
 
+  // Histogram/EQ counters are device-scope atomics read across threadgroups:
+  // use device barriers/fences around the group barrier so writes are visible
+  // before release/EQ reads (missing ordering caused rare invalid indices).
   const int BC = 1024;
   const int EP = 1025;
   const int GT = 1026;
@@ -1861,7 +1864,7 @@ _DSA_TOPK_COOP_SRC = r"""
                                 memory_order_relaxed);
     }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     if (tid == 0) {
       const uint target = atomic_load_explicit(
           (device atomic_uint*)&sc[EP], memory_order_relaxed) + 1u;
@@ -1870,7 +1873,8 @@ _DSA_TOPK_COOP_SRC = r"""
           mem_flags::mem_device);
       if (prev == (uint)(G - 1)) {
         atomic_store_explicit((device atomic_uint*)&sc[BC], 0u,
-                              memory_order_relaxed);
+                              memory_order_release, mem_flags::mem_device);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_release);
         atomic_fetch_add_explicit(
             (device atomic_uint*)&sc[EP], 1u, memory_order_acq_rel,
             mem_flags::mem_device);
@@ -1919,10 +1923,10 @@ _DSA_TOPK_COOP_SRC = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
     atomic_store_explicit((device atomic_uint*)&sc[EQ + tg], s_eq,
-                          memory_order_relaxed);
+                          memory_order_release, mem_flags::mem_device);
   }
 
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   if (tid == 0) {
     const uint target = atomic_load_explicit(
         (device atomic_uint*)&sc[EP], memory_order_relaxed) + 1u;
@@ -1931,7 +1935,8 @@ _DSA_TOPK_COOP_SRC = r"""
         mem_flags::mem_device);
     if (prev == (uint)(G - 1)) {
       atomic_store_explicit((device atomic_uint*)&sc[BC], 0u,
-                            memory_order_relaxed);
+                            memory_order_release, mem_flags::mem_device);
+      atomic_thread_fence(mem_flags::mem_device, memory_order_release);
       atomic_fetch_add_explicit(
           (device atomic_uint*)&sc[EP], 1u, memory_order_acq_rel,
           mem_flags::mem_device);
@@ -1940,10 +1945,12 @@ _DSA_TOPK_COOP_SRC = r"""
                                   memory_order_acquire,
                                   mem_flags::mem_device) < target) {}
     }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_acquire);
     uint peq = 0u;
     for (int g = 0; g < tg; ++g) {
       peq += atomic_load_explicit((device atomic_uint*)&sc[EQ + g],
-                                  memory_order_relaxed);
+                                  memory_order_acquire,
+                                  mem_flags::mem_device);
     }
     const uint local_eq = s_eq;
     uint take = 0u;

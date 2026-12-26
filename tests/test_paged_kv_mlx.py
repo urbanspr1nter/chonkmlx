@@ -283,6 +283,47 @@ class PagedKVTest(unittest.TestCase):
             self.assertEqual(sorted(vals),
                              sorted(np.array(got2).reshape(-1).tolist()))
 
+    def test_coop_topk_outputs_valid_multi_stress(self):
+        from chonkmlx import kernels as K
+        T, L, kk = 4, 60000, 2048
+        keys = mx.random.randint(0, 2**31 - 1, shape=(L * T,),
+                                 dtype=mx.uint32, key=mx.random.key(811))
+        mx.eval(keys)
+        refs = []
+        for t in range(T):
+            row = mx.contiguous(keys.reshape(L, T)[:, t])
+            ref = K.dsa_prefill_topk(row, L, kk)
+            mx.eval(ref)
+            refs.append(set(int(x) for x in np.array(ref).reshape(-1).tolist()))
+        for rnd in range(16):
+            outs = []
+            for layer in range(8):
+                for t in range(T):
+                    outs.append(K.dsa_topk_coop_t1(
+                        keys, kk, key_stride=T, key_offset=t, n_keys=L))
+            mx.eval(*outs)
+            for z, out in enumerate(outs):
+                arr = np.array(out).reshape(-1)
+                self.assertEqual(arr.size, kk)
+                self.assertGreaterEqual(int(arr.min()), 0)
+                self.assertLess(int(arr.max()), L)
+                got = set(int(x) for x in arr.tolist())
+                self.assertEqual(len(got), kk)
+                self.assertEqual(got, refs[z % T])
+
+    def test_sampler_rejects_nonfinite_logits(self):
+        from chonkmlx.engine import _np_filtered_probs
+        good = np.zeros(16, dtype=np.float32)
+        idx, probs = _np_filtered_probs(good, 0.005, 1.0)
+        self.assertEqual(len(idx), 16)
+        bad = good.copy()
+        bad[3] = np.nan
+        with self.assertRaises(RuntimeError):
+            _np_filtered_probs(bad, 0.005, 1.0)
+        bad[3] = np.inf
+        with self.assertRaises(RuntimeError):
+            _np_filtered_probs(bad, 0.005, 1.0)
+
     def test_prefix_cache_evicts_under_pool_pressure(self):
         pool = self._pool(2)
         cache = PagedPrefixCache(pool, budget_mb=64, min_tokens=1)

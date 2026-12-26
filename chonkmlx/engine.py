@@ -93,6 +93,8 @@ def _np_filtered_probs(x: np.ndarray, min_p: float, temp: float = 1.0):
     """Min-p filtered softmax over logits, avoiding a full x/temp copy."""
     x = x.astype(np.float32, copy=False)
     m = float(x.max())
+    if not math.isfinite(m):
+        raise RuntimeError("non-finite logits (max is NaN/Inf)")
     if min_p > 0.0:
         thr = m + float(temp) * math.log(float(min_p))
         idx = np.nonzero(x >= thr)[0]
@@ -1012,6 +1014,8 @@ class Engine:
             return _np_filtered_probs(_np_logits_f32(full[row]), min_p, temp)
         ii = idx_np[row, :count].astype(np.int64)
         vv = vals_np[row, :count]
+        if not np.isfinite(vv).all():
+            raise RuntimeError("non-finite logits in GPU min-p support")
         order = np.argsort(ii)
         ii = ii[order]
         vv = vv[order]

@@ -4,6 +4,41 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 `docs/` (`PERFORMANCE.md`, `EVALS.md`, `PAGED_KV.md`, `CONTINUOUS_BATCHING.md`,
 `BATCHED_DECODE.md`, `RDMA.md`, `MCDMA_RESEARCH.md`); git history has older logs.
 
+
+## Current state / recent fix — repeated `<unk>` after long MTP decode (resolved)
+
+- **Root cause found and fixed (this commit):** `dsa_topk_coop_t1` (decode &
+  speculative-verify DSA top-k) used global atomics for its histogram and
+  per-group `EQ` counts with only threadgroup-scope barriers/relaxed loads.
+  Very rarely (~1 in a few hundred thousand top-k calls) one output slot was
+  left unwritten/garbage (observed index `1,030,077,865` at L=59,571). The
+  paged gather then read out-of-bounds K/V (huge/NaN), poisoning a hidden row
+  and GDP state; `minp_support_rows` returned count 0, `_np_filtered_probs`
+  fell back to `argmax(NaN)=0` (Tekken `<unk>`), and once that NaN state was
+  committed every later logits row was NaN → token 0 repeated forever.
+- **Evidence:** exact step4 session replay; teacher-forced full prefill and
+  T=1 incremental replay of the 11,692 valid tokens were finite/healthy
+  (top token 11,624); direct MTP stochastic replay caught the event at
+  DSA layer 32, top-k row 3 (garbage max index → pooled K/V ~1e38/NaN →
+  hidden/logits row3 NaN → GDP row3 NaN). Fenced kernel: 800,000-call
+  multi-query stress (`8 layers × T=4` per graph) had 0 invalid outputs, and
+  the 20,000-token MTP replay had 0 anomalies/0 token0 (136.7 tok/s single).
+- **Changes:** `chonkmlx/kernels.py` device-scope release/acquire barriers+
+  fences in `_DSA_TOPK_COOP_SRC` (BC reset, histogram and EQ visibility);
+  `chonkmlx/engine.py` now raises on non-finite logits in `_np_filtered_probs`
+  and compact GPU-support paths instead of silently sampling token 0; new
+  tests `test_coop_topk_outputs_valid_multi_stress` and
+  `test_sampler_rejects_nonfinite_logits`.
+- **Tests after fix (all passing):** `test_paged_kv_mlx` 13/13, prefix_cache
+  6/6, scheduler_hardening 9/9, scheduler_mtp 12/12, multimodal 6/6, SSE 3/3;
+  pure suite 20/20.
+- **Server state:** TP2 server was restarted on both test Macs with the fix;
+  `/health` is ok and a sanity chat passed (221 tok/s decode, no `<unk>`).
+  Temp repro scripts/logs live under `/tmp` on the test machines.
+- **Repo state:** fix, regression tests, and docs are committed and pushed to
+  the public `chonkmlx` repository; Mac deployments have matching
+  `chonkmlx/` and `tests/test_paged_kv_mlx.py`.
+
 ## 1. Goal, constraints, decisions
 
 - Custom MLX + Metal inference engine for **NemoChonk-Nano-95B-A7B-Preview**
