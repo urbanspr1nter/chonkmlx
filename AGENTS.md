@@ -5,39 +5,34 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 `BATCHED_DECODE.md`, `RDMA.md`, `MCDMA_RESEARCH.md`); git history has older logs.
 
 
-## Current state / recent fix — repeated `<unk>` after long MTP decode (resolved)
+## Current state / recent fixes
 
-- **Root cause found and fixed (this commit):** `dsa_topk_coop_t1` (decode &
-  speculative-verify DSA top-k) used global atomics for its histogram and
-  per-group `EQ` counts with only threadgroup-scope barriers/relaxed loads.
-  Very rarely (~1 in a few hundred thousand top-k calls) one output slot was
-  left unwritten/garbage (observed index `1,030,077,865` at L=59,571). The
-  paged gather then read out-of-bounds K/V (huge/NaN), poisoning a hidden row
-  and GDP state; `minp_support_rows` returned count 0, `_np_filtered_probs`
-  fell back to `argmax(NaN)=0` (Tekken `<unk>`), and once that NaN state was
-  committed every later logits row was NaN → token 0 repeated forever.
-- **Evidence:** exact step4 session replay; teacher-forced full prefill and
-  T=1 incremental replay of the 11,692 valid tokens were finite/healthy
-  (top token 11,624); direct MTP stochastic replay caught the event at
-  DSA layer 32, top-k row 3 (garbage max index → pooled K/V ~1e38/NaN →
-  hidden/logits row3 NaN → GDP row3 NaN). Fenced kernel: 800,000-call
-  multi-query stress (`8 layers × T=4` per graph) had 0 invalid outputs, and
-  the 20,000-token MTP replay had 0 anomalies/0 token0 (136.7 tok/s single).
-- **Changes:** `chonkmlx/kernels.py` device-scope release/acquire barriers+
-  fences in `_DSA_TOPK_COOP_SRC` (BC reset, histogram and EQ visibility);
-  `chonkmlx/engine.py` now raises on non-finite logits in `_np_filtered_probs`
-  and compact GPU-support paths instead of silently sampling token 0; new
-  tests `test_coop_topk_outputs_valid_multi_stress` and
-  `test_sampler_rejects_nonfinite_logits`.
-- **Tests after fix (all passing):** `test_paged_kv_mlx` 13/13, prefix_cache
-  6/6, scheduler_hardening 9/9, scheduler_mtp 12/12, multimodal 6/6, SSE 3/3;
-  pure suite 20/20.
-- **Server state:** TP2 server was restarted on both test Macs with the fix;
-  `/health` is ok and a sanity chat passed (221 tok/s decode, no `<unk>`).
-  Temp repro scripts/logs live under `/tmp` on the test machines.
-- **Repo state:** fix, regression tests, and docs are committed and pushed to
-  the public `chonkmlx` repository; Mac deployments have matching
-  `chonkmlx/` and `tests/test_paged_kv_mlx.py`.
+- **TP2 fence livelock fixed (Dec 26 2026):** `scripts/mlx_0.33_fence_fast_synch.patch`
+  previously deferred `Fence::wait(GPU)` into the current command encoder
+  (`PendingFenceWait` / wait-fusion). A GPU spin wait could then start before earlier
+  encoders finished, causing rare TP2/JACCL livelocks: long-prompt prefill froze
+  (`position` static, `Scheduler::wait_for_capacity`), and a later decode collapsed to
+  ~0.4 tok/s (rank 0 CPU stream in JACCL `all_reduce`; rank 1 in `Fence::wait`;
+  Metal command-queue submit blocked). Restored upstream MLX's isolated spin-wait
+  encoder (`Fence::wait` ends/restarts encoder + `end_encoding(true)` fence ordering,
+  MLX PR #4689); kept fused `coherent_update` and scheduler task batching. Wait-fusion
+  markers/kernels are currently inert. Rebuilt patched libmlx on both Macs, md5
+  `b887ecf56453f48ba74ac6fa0e5f3fd0` (`scripts/check_runtime.py` updated); notebook
+  backups of the old dylib are `/tmp/libmlx.dylib.orig` on each Mac.
+- Validation after fix: TP2 MTP stress 8k tokens (256 prompt) 0 slow rounds,
+  ~227 tok/s; live server 200-token/1000-token chats decode ~154–160 tok/s;
+  `test_paged_kv_mlx` 13/13 with rebuilt lib. Server restarted on fixed lib
+  (`mlx.launch` PID `57620`), health ok, prefix cache empty.
+- **`<unk>` loop fixed earlier:** `dsa_topk_coop_t1` cooperative top-k now has
+  device-scope barriers/fences (uninitialized slot → garbage index → OOB paged K/V →
+  NaN state → `argmax(NaN)=0`); `engine.py` raises on non-finite logits instead of
+  silently emitting token 0. Regression tests in `test_paged_kv_mlx.py`; 800k-call
+  stress and 20k-token MTP replay clean.
+- All MLX/pure test suites passed (paged 13, prefix 6, hardening 9, MTP 12,
+  multimodal 6, SSE 3, pure 20) before the libmlx rebuild; re-run after any further
+  runtime change.
+- Repo state: fix/docs are synchronized in the public `chonkmlx` repository;
+  Mac deployments have matching `chonkmlx/`, scripts, and tests.
 
 ## 1. Goal, constraints, decisions
 
@@ -81,7 +76,7 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 - **Runtime pins** (`pyproject.toml`): `mlx==0.33.0`, `numpy==2.5.5`,
   `pillow==13.0.0`, `opencv-python-headless==5.1.0.95`,
   `mistral_common==2.0.0rc1`. Tested patched `libmlx.dylib` md5
-  `2783ec47f43e8950617ac9a8ce020fe2` (patch:
+  `b887ecf56453f48ba74ac6fa0e5f3fd0` (patch:
   `scripts/mlx_0.33_fence_fast_synch.patch`; stock MLX also runs).
   `scripts/check_runtime.py` verifies versions/checksum.
 

@@ -226,15 +226,15 @@ chonkmlx tp2 --hostfile /tmp/hostfile_jaccl.json \
   control collectives (same venv path and converted weights on both Macs).
 - `chonkmlx tp2` forwards exported `CHONKMLX_*` variables and sets up
   `mlx.launch`/JACCL from the hostfile (`MLX_METAL_FAST_SYNCH=1`).
-- The recommended patched MLX 0.33 wait-fusion/fast-synch build is reproducible
-  from [`scripts/mlx_0.33_fence_fast_synch.patch`](scripts/mlx_0.33_fence_fast_synch.patch);
+- The recommended patched MLX 0.33 fast-synch build is reproducible from
+  [`scripts/mlx_0.33_fence_fast_synch.patch`](scripts/mlx_0.33_fence_fast_synch.patch);
   `pyproject.toml` pins the tested dependency versions (`mlx==0.33.0`,
   `numpy==2.5.5`, `pillow==13.0.0`, `opencv-python-headless==5.1.0.95`,
   `mistral_common==2.0.0rc1`). The tested patched libmlx checksum is
-  `2783ec47f43e8950617ac9a8ce020fe2`; run `python scripts/check_runtime.py`
+  `b887ecf56453f48ba74ac6fa0e5f3fd0`; run `python scripts/check_runtime.py`
   on a new Mac to verify versions/patch. A locally rebuilt patched dylib may
   have a different checksum; verify correctness/benchmarks then.
-  stock MLX also runs the engine (slower TP2).
+  Stock MLX also runs the engine (slower TP2).
 - Cleanup: wrapper environments/auto-converted weights live under `~/.chonkmlx`
   (`rm -rf ~/.chonkmlx` to remove); manually managed weights may also be under
   `~/.chonkmlx`. Restore networking if desired:

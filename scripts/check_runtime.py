@@ -17,7 +17,7 @@ EXPECTED = {
     "opencv-python-headless": "5.1.0.95",
     "mistral_common": "2.0.0rc1",
 }
-TESTED_LIBMLX_MD5 = "2783ec47f43e8950617ac9a8ce020fe2"
+TESTED_LIBMLX_MD5 = "b887ecf56453f48ba74ac6fa0e5f3fd0"
 
 
 def main() -> int:

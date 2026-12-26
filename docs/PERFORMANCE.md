@@ -90,6 +90,14 @@ Phase 12–13 improved TP2 by:
 - Phase 15 MLX wait-fusion marker on wide-residual kernels (TP-only via
   `K.set_wait_fusion`, stripped for single-node) to fuse CPU→GPU waits into the wide
   kernels' prologues.
+- **Stability correction (Dec 26 2026):** the deferred `PendingFenceWait` path could
+  place a GPU spin wait in the same command encoder as earlier work; under TP2/JACCL
+  this rarely caused a fence livelock (prefill stall, or decode collapsing to ~0.4
+  tok/s with rank 0 in `all_reduce`, rank 1 in `Fence::wait`, Metal submit blocked).
+  The patch now restores MLX's isolated spin-wait encoder (`end_encoding(true)`,
+  PR #4689); wait-fusion markers remain inert (the pending queue is empty). Fused
+  `coherent_update` and scheduler task batching are retained. New libmlx md5
+  `b887ecf56453f48ba74ac6fa0e5f3fd0`.
 - Lazy-weight compile guard (`Model._materialize_weights`) so T=1-first compiles don't
   hit a ~51 ms/token lazy-Load slow path.
 - Phase 16: GPU categorical sampling (`mx.random.categorical`, GPU min_p/top_p/top_k;
