@@ -5,163 +5,127 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 `BATCHED_DECODE.md`, `RDMA.md`, `MCDMA_RESEARCH.md`); git history has older logs.
 
 
-### Prefix-cache metadata / working-set budget fix (Dec 26 2026 ~18:35 PST)
+## Current state (Dec 26 2026 ~20:55 PST)
 
-- Diagnosed from the degraded state: `PagedPrefixCache` charged only unique KV
-  pages. Every cached entry also retained 32 GDP layers' `state` + `conv_state`
-  arrays (13.55 MiB/entry at TP2), `last_hidden`, and token ndarray outside the
-  pool; 641 entries held 8.48 GiB/rank unaccounted. Degraded server active
-  memory was ~80.2 GiB vs MLX allocator `gc_limit = 0.95 * 77.76 = 73.87 GiB`,
-  with buffer cache collapsed to 43 MiB and frequent BufferCache clears.
-- Fixed in public repo: `PagedPrefixCache` tracks a separate page budget and
-  `metadata_budget` (`metadata_used_mb`, `page_used_mb`, `used_mb`), charges
-  snapshot metadata on insert and LRU-evicts on either budget; fixed non-first
-  entry removal hitting dataclass numpy-array equality (`eq=False` + identity
-  removal); planner now reads MLX `max_recommended_working_set_size` and caps
-  planned base + vision + pool + metadata below 85% of the allocator GC limit,
-  reserving 15% of the effective pool budget as `prefix_metadata_mb`; server
-  passes it through, Engine direct uses `pool_budget_mb`, health/metrics expose
-  the new fields; docs/env example updated.
-- Validation: controlled TP2 reproduction showed metadata leak accounting
-  (64 entries -> 0.875 GiB active delta vs 22.5 MiB charged page), cache cliff
-  at >=74 GiB, but did NOT reproduce the server's throughput collapse at 82 GiB
-  in short runs (decode/prefill remained healthy), so TP2 fence/JACCL issue
-  below is still open. Tests passed: pure 17, paged 16, prefix 6, hardening 9,
-  MTP 12, SSE 3.
-- Deployed to both Macs and restarted TP2 server. Startup budget line:
-  `available=27.5GB ... max_kv_mb=13968 prefix_cache_mb=10477
-  prefix_metadata_mb=3666 gc_limit=73.9GB safe_active=62.8GB` (explicit env
-  request 24000+18000 capped to safe pool 24435 MB / 1086 pages). Health after
-  startup: active ~50.8 GiB, cache ~5.4 GiB; cached chat follow-up reports
-  `page_used_mb=22.5`, `metadata_used_mb=13.55`, `used_mb=36.05`.
+### TP2 server / diagnostics now live
+- Public repo `main` includes the prefix-cache metadata/budget fix and the
+  opt-in debug mode + diagnostics UI; Macs synced and TP2 server restarted
+  normally (`tp_size=2`, `active=0` twice-checked idle after test traffic).
+- Debug mode is enabled in the server env (`CHONKMLX_DEBUG=1`,
+  `CHONKMLX_DEBUG_STALL_S=30`; pre-debug backup kept on the head Mac).
+  Startup prints per-rank debug log paths under `~/.chonkmlx/logs/` and
+  `📊 diagnostics UI: http://HOST:PORT/ui`.
+- Diagnostics UI: `/ui` (alias `/dashboard`), self-contained dense page showing
+  memory/GC/pool/prefix bars, current prefill/vision/MTP state, phase/step
+  timing percentiles, debug/runtime state, recent event ring with filters,
+  copy/download `/diagnostics.json`, and snapshot button. `/debug/recent` and
+  `/diagnostics.json` work even without `--debug`; `/debug/snapshot` and
+  persistent debug log/stall watcher require debug mode.
+- Slim server health: effective budgets `max_kv_mb=13968`,
+  `prefix_cache_mb=10477`, `prefix_metadata_mb=3666` (pool 24435 MB, capped by
+  working-set plan from requested 24000+18000), `gc_limit=73.9 GiB`,
+  `safe_active=62.8 GiB`, active ~50.8 GiB with ~5.4 GiB MLX cache on startup.
+- Restart lesson: one too-fast restart raced distributed init and silently fell
+  back to `tp_size=1` (full model ~52 GiB active -> planner shrank pool to
+  6.4 GB/prefix 0). Clean stop + verify no local/remote `tp2_server_entry.py`
+  and port closed + ~4s settle restored TP2. TODO: add Engine fail-fast when
+  `MLX_RANK`/JACCL env is present but group size <= 1.
 
-### Debug mode added (Dec 26 2026 ~20:05 PST, built locally; deploy after live session)
+### Prefix-cache metadata / working-set budget fix (resolved)
+- New `PagedPrefixCache` accounting: separate page budget + metadata budget
+  (`page_used_mb`, `metadata_used_mb`, `used_mb`, budgets); charges GDP/conv
+  states, `last_hidden`, token arrays on insert and LRU-evicts on either budget.
+  Fixed non-first entry removal numpy-array dataclass equality (`eq=False` +
+  identity removal).
+- Planner (`chonkmlx/memory.py`) reads
+  `max_recommended_working_set_size`, caps planned base+vision+pool+metadata
+  below 85% of MLX allocator GC limit (`0.95 * rec`), and reserves
+  `prefix_metadata_mb` = 15% of effective pool budget. Explicit oversize
+  requests are capped with a warning. Engine direct sizing uses
+  `pool_budget_mb`; health/metrics expose new fields.
+- Reproduction validation: 13.55 MiB metadata/entry at TP2 (641 entries =
+  8.48 GiB/rank unaccounted before fix); cache cliff confirmed at active >74 GiB
+  (493 MiB -> ~0 cache), but controlled short TP2 runs at 82 GiB active did not
+  reproduce the server's throughput collapse (~5x prefill slowdown), so the
+  fence/JACCL issue below is still considered open separately.
+- Tests passed: pure 26, paged 16, prefix 6, hardening 9, MTP 12, SSE 4.
 
-- New `chonkmlx/debug.py`: thread-safe `TimingRing` (bounded 512 events, cumulative
-  counts, step/phase p50/p90/p99/max, progress/busy tracking), persistent debug
-  logger, diagnostics capture, and non-destructive stall watcher.
-- CLI/env: `--debug` / `CHONKMLX_DEBUG=1`, `--debug-log-dir` /
-  `CHONKMLX_DEBUG_LOG_DIR` / `CHONKMLX_LOG_DIR` (default `~/.chonkmlx/logs`),
-  `--debug-stall-s` / `CHONKMLX_DEBUG_STALL_S` (default 30s, 0 disables
-  watcher). Working with `scripts/tp2_server_entry.py` via env.
-- Debug log: `chonkmlx-r<rank>-<timestamp>.log` under log dir; console keeps
-  requested log level while file gets DEBUG. Path printed in startup banner
-  (`🔧 debug logging enabled: ...`) and `/health.debug.log_path`.
-- Instrumentation (`chonkmlx/batching.py`): timing ring added to scheduler
-  (`submit`, `image_init`, `prefill_start`, `prefill_done`, phase events for
-  `vision`, `prefill`, `prefill_batch`, `mtp_round`, `step`/`step_start`).
-  `prefill_progress` now includes `phase` (`vision`/`prefill`), `images`, and
-  `vision_layers_done/total` when applicable.
-- Observability: `/health.debug.timing` summary; `/metrics` adds debug enabled,
-  ring/busy/progress, step/phase latency gauges, slow-event and image-request
-  counters; `GET /debug/recent?limit=N` returns ring events; `GET /debug/snapshot`
-  writes health/timing/system/sample diagnostics to timestamped dir. Watcher
-  records memory every 5s and on busy + no progress >= stall_s captures once per
-  stall episode (does not kill/restart).
-- Diagnostics UI (`chonkmlx/dashboard.py`, served at `/ui` or `/dashboard`,
-  self-contained dense page, no external assets): memory/GC/pool/prefix gauges,
-  current prefill phase + images + vision layer progress, MTP stats, timing
-  phase table + step percentiles, debug/runtime panel, recent event ring table
-  with text/kind/slow filters, pause/refresh/interval controls, copy diagnostics
-  and `/diagnostics.json` download, snapshot button (debug-only). Added
-  `/diagnostics.json`; `/debug/recent` now works even without `--debug` while
-  `/debug/snapshot` remains debug-only. Startup banner prints UI URL.
-- Validation: pure tests 26 plus Mac MLX tests passed at deployment
-  (`tests.test_sse_keepalive_mlx` 4 incl debug endpoints, scheduler hardening 9,
-  MTP 12). Deployed to both Macs and restarted TP2 server with
-  `CHONKMLX_DEBUG=1` in `~/.chonkmlx/server.env` (backup:
-  `~/.chonkmlx/server.env.bak_predebug`). Startup prints rank debug log paths and
-  `📊 diagnostics UI: http://HOST:PORT/ui`. Verified live: `/ui` 200 (24 KB),
-  `/diagnostics.json` (tp2/status ok/recent), `/debug/snapshot` writes
-  `health.json/timing.json/system.txt/sample.txt` (~1.3s), text + image request
-  OK (image request instrumented 30 vision layers + prefill phases).
-- Deployment note: a too-fast restart once left distributed init at `tp_size=1`
-  (silent `strict=False` fallback -> full model/52 GB active/full-model planner
-  collapse). Clean kill + wait until no local/remote `tp2_server_entry.py` and
-  port closed + 4s settle restored normal TP2 (`tp_size=2`, pool 24.4 GB,
-  active ~50.8 GiB). Worth adding an Engine fail-fast guard when MLX_RANK/JACCL
-  env is present but group size <= 1.
+### Debug mode + diagnostics UI (deployed, commit 726fa1e lineage)
+- `chonkmlx/debug.py`: thread-safe `TimingRing` (512 events, cumulative counts,
+  step/phase p50/p90/p99/max, progress/busy), persistent debug logger,
+  diagnostics capture, non-destructive stall watcher (captures once per stall
+  episode after no-progress threshold; never kills/restarts).
+- CLI/env: `--debug`/`CHONKMLX_DEBUG=1`, `--debug-log-dir`/
+  `CHONKMLX_DEBUG_LOG_DIR`/`CHONKMLX_LOG_DIR` (default `~/.chonkmlx/logs`),
+  `--debug-stall-s`/`CHONKMLX_DEBUG_STALL_S` (default 30s, 0 disables).
+  Console keeps requested level; file gets DEBUG.
+- Instrumentation (`chonkmlx/batching.py`): ring events `submit`, `image_init`,
+  `prefill_start`, `prefill_done`, phases `vision`, `prefill`, `prefill_batch`,
+  `mtp_round`, `step`/`step_start`; `prefill_progress` includes `phase`
+  (`vision`/`prefill`), `images`, `vision_layers_done/total`.
+- Endpoints: `/health.debug.timing`, `/metrics` debug/ring/step/phase/slow/image
+  series, `/debug/recent?limit=N`, `/diagnostics.json`, `/debug/snapshot`
+  (debug only, writes health/timing/system/sample), `/ui`/`/dashboard` (dense
+  self-contained diagnostics page).
+- Verified live: text request (~220 tok/s decode, 16 tok), image request
+  (1,433 prompt tokens; 30 vision layers ~14 ms each then exact prefill phases),
+  manual snapshot (`health.json/timing.json/system.txt/sample.txt`), UI 200
+  (~24 KB), live request MTP rounds ~13.4 ms / 2-3 tokens per round with no slow
+  events. Mac tests: SSE debug endpoints 4, hardening 9, MTP 12, pure 26.
 
-## Current triage — TP2 fence degradation RECURRED on fixed lib (Dec 26 2026 ~17:45 PST)
+## Open issue — intermittent TP2 fence/JACCL degradation (not root-caused)
 
-### Immediate state (preserve for debugging)
-- TP2 server is **still RUNNING in degraded state** for observation:
-  `mlx.launch` PID `57620`, rank0 PID `57625` on mac1, rank1 PID `24135` on mac2;
-  started 11:08 PST on patched lib md5 `b887ecf56453f48ba74ac6fa0e5f3fd0`.
-  Uptime ~6.5 h, ~645 solo requests, 528,674 solo tokens.
-- Degradation timeline today: logs 17:27–17:30 decode fell to
-  122/106/126/80/118/60/80/32 tok/s; a request from ~17:30 timed out
-  `status=499 duration_ms=310951 client_disconnect` at 17:36:04. Current request at
-  17:44: prompt **293,646**, `approx:true`, position **101,447** at
-  **elapsed 182.3 s** (~550 tok/s vs ~3,000 tok/s normal). Still advancing slowly,
-  effectively livelocked.
-- Captured evidence on the Macs (do not overwrite):
-  mac1 `/tmp/degraded_health.json`, `/tmp/degraded_log_tail.txt`,
-  `/tmp/sample_degraded_mac1.txt`, `/tmp/sample_now_pref.txt`;
-  mac2 `/tmp/sample_degraded_mac2.txt`.
-- Both rank samples again show the same signature: main eval thread in
-  `Scheduler::wait_for_capacity`; CPU stream thread wedged/spinning in
-  `Fence::wait` CPU lambda + JACCL `all_reduce`/`all_sum`; Metal
-  `IOGPUCommandQueueSubmitCommandBuffers` blocked. Rank1 sample: 123/193 samples in
-  JACCL all_sum, 33/193 in CPU `Fence::wait`.
-- Decision pending: leave server up briefly to inspect live state; kill all ranks
-  before rebuilding/testing Macs, then restart on the next lib. Do NOT run a second
-  heavy MLX process while server is up.
+### Evidence from Dec 26 recurrence
+- Earlier recurrence on fixed lib `e34a662` (restored isolated `Fence::wait`
+  spin-wait encoder, wait-fusion inert, md5
+  `b887ecf56453f48ba74ac6fa0e5f3fd0`): after ~6.5 h / ~645 requests / 528k solo
+  tokens decode decayed from ~130-190 to 30-120 tok/s, then 310 s timeout;
+  prefill crawled ~550 tok/s vs ~3,000 normal. Captured evidence remains on the
+  Macs under `/tmp/degraded_*`, `/tmp/sample_degraded_mac*`, `/tmp/sample_now_pref.txt`.
+- Both rank samples: main eval thread in `Scheduler::wait_for_capacity`; CPU
+  stream in `Fence::wait` CPU spin + JACCL `all_reduce`/`all_sum`; Metal
+  `IOGPUCommandQueueSubmitCommandBuffers` blocked.
+- Memory was high at that point (active ~80.2 GiB > GC limit 73.9 GiB) and
+  prefix metadata leak was real (fixed above), but controlled memory-only
+  reproduction did not reproduce throughput collapse. Treat fence/JACCL as
+  still open.
+- **Image-path lead:** user observed stalls tend to appear when the engine has
+  to read/encode an image; both earlier harness stalls (turn6 step64 300 s
+  timeout; turn7 step40 ~217 chunks over 611 s) followed image-bearing tool
+  results. New debug instrumentation distinguishes `vision` vs `prefill` phase
+  and logs per-layer vision timing; watch for TP2 vision collective/fence
+  ordering issues next.
 
-### Why the earlier fix was insufficient
-- Commit `e34a662` claimed to fix the TP2 fence livelock by restoring upstream
-  isolated spin-wait encoder (`Fence::wait` ends/restarts encoder +
-  `end_encoding(true)`, MLX PR #4689) and making wait-fusion pending path inert,
-  while keeping fused `coherent_update` + scheduler task batching. Current
-  recurrence proves this was not sufficient (or another retained patch component /
-  JACCL interaction is the real trigger).
-- Be honest: earlier "fixed" docs are premature; treat TP2 fence livelock as ACTIVE.
+### Next steps
+1. On any recurrence, use live `/ui`, copy/download `/diagnostics.json`, and
+   `/debug/snapshot` (or rely on auto stall capture) BEFORE killing; inspect
+   whether stuck in `vision` vs `prefill`/`mtp_round` and compare rank logs.
+2. If memory is cleared and stall still shows fence/JACCL signature, A/B libmlx
+   variants: stock `Fence::update` (revert fused coherent_update), revert
+   `scheduler.cpp` task batching, stock MLX 0.33 with fast-synch 0/1.
+3. Add Engine fail-fast guard for distributed env with group size <=1.
+4. Test multimodal TP2 paths directly (image prefill/prefix/restore) and
+   reproduce with long TP2 soak + image requests.
 
-### Next experiments / suspects
-1. Rebuild libmlx with **stock `Fence::update`** (revert fused `coherent_update` to
-   input_coherent + barrier + fence_update), keeping isolated wait; test stability.
-2. Revert patched **`scheduler.cpp` task batching** (single task per lock loop) while
-   keeping isolated wait/coherent_update; test stability.
-3. Test **stock MLX 0.33 libmlx** with `MLX_METAL_FAST_SYNCH=0` and `=1` (download
-   wheel/extract stock dylib from PyPI into a temp lib path) to isolate our patch.
-4. Inspect degraded health JSON for prefix-cache/pool/memory state; check JACCL
-   connection/QP errors via server logs (`Connection::check_stalled` would error).
-5. Add a reliable repro/soak that forces long-lived TP2 decode+prefill cycles and
-   detect fence degradation; compare variants with per-round latency tracking.
-
-### Rebuild infrastructure (on mac1)
-- Source: `/tmp/mlx-033` = MLX v0.33.0 with fence.cpp fixed + local build hacks:
-  CMakeLists forces `MLX_METAL_VERSION=400` and kernels/CMakeLists skips
-  metallib build (no `metal` compiler on Mac; reuses existing wheel `mlx.metallib`);
-  `/tmp/mlx-033/mlx_scan_headers.py` replaces `xcrun metal` header preprocessing in
-  `make_compiled_preamble.sh` (build-only hack; do not commit to patch).
-- Build dir `/tmp/mlx-build-shared` configured
-  `-DBUILD_SHARED_LIBS=ON -DMLX_BUILD_TESTS=OFF -DMLX_BUILD_EXAMPLES=OFF
-   -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF -DMLX_BUILD_GGUF=OFF
-   -DMLX_BUILD_SAFETENSORS=ON`; `ninja mlx`; output
-  `/tmp/mlx-build-shared/libmlx.dylib` (links existing package libjaccl.dylib).
-- Tools: `/tmp/mlxtools/venv/bin/{cmake,ninja}`.
-- Deploy: copy `libmlx.dylib` to `~/.chonkmlx/venv/lib/python3.12/site-packages/mlx/lib/`
-  on both Macs (copy to the same venv path on Mac2); rerun `scripts/check_runtime.py`.
-- Backups on each Mac: `/tmp/libmlx.dylib.orig` (pre-e34a662 patched lib with
-  PendingFenceWait), `/tmp/libmlx.dylib.fixed_wait_only` (current e34a662 lib).
-  Existing `mlx.metallib` and `libjaccl.dylib` are unchanged stock 0.33.
-- General patch file in repo: `scripts/mlx_0.33_fence_fast_synch.patch` (e34a662);
-  source test copy `/tmp/mlx-033-clean` stock clone for validating patches.
-- Stress: `/tmp/mtp_tp2_stress.py N P MAXLEN` (TP2 MTP decode with slow-round logs);
-  new lib short stress `/tmp/stress_mtp_fixed2.log` (8000 tokens, 256 prompt, 227.6 tok/s,
-  0 slow). `/tmp/hostfile_jaccl_nofast.json` sets `MLX_METAL_FAST_SYNCH=0`;
-  `/tmp/stress_mtp_nofast.log` showed fast-synch-off much slower (~50 ms rounds).
-- Incident harness transcript (scratch directory outside repo) confirmed two
-  incidents: turn6 step64 300 s idle timeout, turn7 step40 ~217 reasoning chunks
-  over 611 s (~0.4 tok/s); not prompt-specific.
+### Rebuild infrastructure (on head Mac)
+- Source `/tmp/mlx-033` = MLX v0.33.0 + fence.cpp fix + local build hacks
+  (forces `MLX_METAL_VERSION=400`, skips metallib build, header scanner
+  `/tmp/mlx-033/mlx_scan_headers.py`); build dir `/tmp/mlx-build-shared`;
+  tools `/tmp/mlxtools/venv/bin/{cmake,ninja}`; shared lib deploy path
+  `~/.chonkmlx/venv/lib/python3.12/site-packages/mlx/lib/libmlx.dylib` on both
+  Macs; backups `/tmp/libmlx.dylib.orig` (old PendingFenceWait lib) and
+  `/tmp/libmlx.dylib.fixed_wait_only`; patch `scripts/mlx_0.33_fence_fast_synch.patch`;
+  stress `/tmp/mtp_tp2_stress.py`, hostfile `/tmp/hostfile_jaccl_nofast.json`.
+- Earlier incident harness transcript (scratch outside repo) confirmed two
+  incidents and prompted the image-lead instrumentation.
 
 ### Earlier resolved fixes (do not regress)
 - **`<unk>` loop:** `dsa_topk_coop_t1` device-scope barriers/fences; non-finite
-  logits guards in engine; regression tests paged 13/13 etc; 800k topk stress and
-  20k MTP replay clean.
-- Repo state: public `chonkmlx` at commit `e34a662`; Mac `chonkmlx/`, scripts, tests
-  synced; `scripts/check_runtime.py` expects md5 `b887...` (will change per rebuild).
+  logits guards; 800k topk stress + 20k MTP replay clean; tests in
+  `tests/test_paged_kv_mlx.py`.
+- Repo state: public `chonkmlx` main; Mac deployments synced with matching
+  `chonkmlx/`, tests, scripts; patched libmlx md5 expected by
+  `scripts/check_runtime.py`.
 
 ## 1. Goal, constraints, decisions
 
@@ -221,18 +185,19 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
     `en3`/`rdma_en3`.
   - SSH mac1→mac2 uses `<mac2-tb-ip>` (keys installed); hostfile
     `/tmp/hostfile_jaccl.json` (generated by `scripts/make_jaccl_hostfile.sh`).
-  - Both: deployment code `$HOME/.chonkmlx/engine` (symlink to
-    `$HOME/nemochonk/engine`), venv `$HOME/.chonkmlx/venv`, converted weights
+  - Both: deployment code `$HOME/.chonkmlx/engine`, venv
+    `$HOME/.chonkmlx/venv`, converted weights
     `$HOME/.chonkmlx/models/converted` (~56 GB), cache GSM8K. Python 3.12 via
     uv. Macs lack `rg`; zsh breaks `echo ===X===` (use `printf`); `mlx.launch`
     rejects `--host`; use `nohup ... >log 2>&1 </dev/null &`.
 - **Live TP2 server** (check `ps`/health; PID changes on restart):
-  - Started via `CHONKMLX_ENV_FILE=~/.chonkmlx/server.env scripts/run_server.sh`
-    from `~/.chonkmlx/engine`; head is `mlx.launch` on mac1 (last seen PID
-    `54105`, rank0 child `54111`; rank1 over SSH `<mac2-tb-ip>`).
+  - Started via `CHONKMLX_ENV_FILE=$HOME/.chonkmlx/server.env scripts/run_server.sh`
+    from `$HOME/.chonkmlx/engine`; head is `mlx.launch` on mac1; rank1 over SSH
+    `<mac2-tb-ip>`; PIDs change on restart.
   - Endpoint: LAN `http://<mac1-lan-ip>:8000/v1`, VPN
-    `http://<mac1-vpn-ip>:8000/v1`; health `/health`; log
-    `/tmp/chonkmlx_server.log`; model name `NemoChonk-Nano-95B-A7B-Preview`.
+    `http://<mac1-vpn-ip>:8000/v1`; diagnostics UI `/ui`; health `/health`;
+    debug logs `$HOME/.chonkmlx/logs/chonkmlx-r<rank>-<timestamp>.log`; launch
+    log `/tmp/chonkmlx_server.log`; model name `NemoChonk-Nano-95B-A7B-Preview`.
   - `~/.chonkmlx/server.env`: `TP=1`, `HOSTFILE=/tmp/hostfile_jaccl.json`,
     `MAX_MODEL_LEN=1048576`, `MAX_BATCH=8`, `MAX_QUEUE=256`,
     `PREFIX_CACHE_MB=18000`, `MAX_KV_MB=24000` (unified pool 42 GB = 1866
@@ -450,13 +415,16 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
     --repeats 2 --warmup 1 --fill-kv
   ```
 - TP2 launch pattern (also scripts `tp2_server_entry.py`, `run_server.sh`):
-  `source ~/nemochonk/venv/bin/activate; cd ~/.chonkmlx/engine;
+  `source "$HOME/.chonkmlx/venv/bin/activate"; cd "$HOME/.chonkmlx/engine";
    mlx.launch --hostfile /tmp/hostfile_jaccl.json --python
    "$HOME/.chonkmlx/venv/bin/python" --cwd "$HOME/.chonkmlx/engine" ...`
 - Sync code from local:
-  `rsync -az --delete --exclude .git --exclude __pycache__ ./ "$USER@HOST:$HOME/nemochonk/engine/"`
+  `rsync -az --delete --exclude .git --exclude __pycache__ ./ "$USER@HOST:$HOME/.chonkmlx/engine/"`
   then restart server; sync both mac1/mac2. Do not run heavy MLX tests while
   server is serving; never run two heavy MLX processes on one 96 GB Mac.
+  Kill/restart cleanly: verify no local/remote `tp2_server_entry.py` and port
+  closed, wait a few seconds for JACCL/GPU cleanup, then launch; confirm
+  `/health` reports `tp_size=2` (silent single-node fallback is a known risk).
 - Server smoke/health:
   `curl -sS http://<mac1-vpn-ip>:8000/health`; access log fields
   `prefill_ms, decode_ms, decode_tok_s, prompt_tokens, completion_tokens,
