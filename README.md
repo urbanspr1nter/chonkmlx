@@ -164,7 +164,10 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   `/health`, `/metrics`, and `/debug/recent`; persistent debug log under
   `~/.chonkmlx/logs/` (path printed at startup and in `/health.debug.log_path`);
   opt-in non-destructive stall snapshots (`/debug/snapshot` and automatic after
-  `--debug-stall-s`, default 30s)
+  `--debug-stall-s`, default 30s). Dense self-contained diagnostics UI at
+  `/ui` (alias `/dashboard`) with memory/pool gauges, prefill/vision/MTP/phase
+  timings, recent events with filters, copy/download `/diagnostics.json`, and
+  one-click snapshot; the timing ring/recent UI works even without `--debug`.
 - Defaults for omitted fields: `--default-reasoning-effort`,
   `--default-max-tokens` (`0`/unset = no completion cap, remaining context),
   `--default-min-p`; JSON access logs via `--log-json`

@@ -58,10 +58,19 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   writes health/timing/system/sample diagnostics to timestamped dir. Watcher
   records memory every 5s and on busy + no progress >= stall_s captures once per
   stall episode (does not kill/restart).
-- Validation so far: pure tests 25 (new `tests/test_debug_timing.py`,
-  `test_metrics.py` debug metrics); MLX endpoint test added to
-  `tests/test_sse_keepalive_mlx.py` to run after server session / at deployment.
-  Not synced to Macs yet; live TP2 server continues untouched on prior code.
+- Diagnostics UI (`chonkmlx/dashboard.py`, served at `/ui` or `/dashboard`,
+  self-contained dense page, no external assets): memory/GC/pool/prefix gauges,
+  current prefill phase + images + vision layer progress, MTP stats, timing
+  phase table + step percentiles, debug/runtime panel, recent event ring table
+  with text/kind/slow filters, pause/refresh/interval controls, copy diagnostics
+  and `/diagnostics.json` download, snapshot button (debug-only). Added
+  `/diagnostics.json`; `/debug/recent` now works even without `--debug` while
+  `/debug/snapshot` remains debug-only. Startup banner prints UI URL.
+- Validation so far: pure tests 26 (new `tests/test_dashboard.py`,
+  `test_debug_timing.py`, `test_metrics.py` debug metrics); MLX endpoint test
+  added to `tests/test_sse_keepalive_mlx.py` to run after server session / at
+  deployment. Not synced to Macs yet; live TP2 server continues untouched on
+  prior code.
 
 ## Current triage — TP2 fence degradation RECURRED on fixed lib (Dec 26 2026 ~17:45 PST)
 

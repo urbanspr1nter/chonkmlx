@@ -23,6 +23,7 @@ import mlx.core as mx
 import numpy as np
 
 from .batching import ContinuousBatchScheduler
+from .dashboard import DASHBOARD_HTML
 from .debug import (TimingRing, capture_diagnostics, configure_logging,
                     default_debug_log_dir, resolve_debug_config,
                     start_debug_watcher)
@@ -153,6 +154,7 @@ class SchedulerClient:
         self._last_mem_refresh = 0.0
         self.ready = threading.Event()
         self.stop_event = threading.Event()
+        self.started_at = time.time()
         self.lock = threading.Lock()
         self.engine = None
         self.tokenizer = None
@@ -435,6 +437,9 @@ class SchedulerClient:
             st["memory"] = dict(self.memory_report)
         st["tp_size"] = self._tp_size
         st["tp_rank"] = self._tp_rank
+        st["uptime_s"] = round(max(0.0, time.time() - self.started_at), 1)
+        st["pid"] = os.getpid()
+        st["max_model_len"] = self.max_model_len
         st["debug"] = {
             "enabled": bool(self.debug_enabled),
             "log_path": self.debug_log_path,
@@ -451,6 +456,13 @@ class SchedulerClient:
             "log_dir": self.debug_log_dir,
             "events": self.timing.recent(limit),
             "timing": self.timing.summary(),
+        }
+
+    def diagnostics_snapshot(self, limit: int = 500):
+        return {
+            "captured_at": time.time(),
+            "health": self.stats(),
+            "recent": self.timing.recent(limit),
         }
 
     def capture_debug_snapshot(self, tag: str = "manual", extra=None):
@@ -593,17 +605,24 @@ def make_handler(client: SchedulerClient, model_name: str,
                 self._send_json(body)
             elif req_path == "/metrics":
                 self._send_text(client.metrics.render(client))
+            elif req_path in ("/ui", "/ui/", "/dashboard", "/dashboard/", "/debug/ui"):
+                self._send_text(DASHBOARD_HTML,
+                                content_type="text/html; charset=utf-8")
             elif req_path in ("/debug/recent", "/debug/recent/"):
-                if not getattr(client, "debug_enabled", False):
-                    self._send_json({"error": {"message": "debug mode is not enabled",
-                                               "type": "invalid_request_error"}}, 404)
-                    return
                 qs = parse_qs(urlparse(self.path).query)
                 try:
                     limit = int(qs.get("limit", ["200"])[0])
                 except Exception:
                     limit = 200
                 self._send_json(client.debug_recent(limit=max(1, min(limit, 2000))))
+            elif req_path in ("/diagnostics.json", "/diagnostics"):
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    limit = int(qs.get("limit", ["500"])[0])
+                except Exception:
+                    limit = 500
+                self._send_json(client.diagnostics_snapshot(
+                    limit=max(1, min(limit, 2000))))
             elif req_path in ("/debug/snapshot", "/debug/snapshot/"):
                 if not getattr(client, "debug_enabled", False):
                     self._send_json({"error": {"message": "debug mode is not enabled",
@@ -621,7 +640,8 @@ def make_handler(client: SchedulerClient, model_name: str,
                     "owned_by": "chonkmlx",
                 }]})
             elif req_path == "/":
-                self._send_json({"service": "chonkmlx", "model": model_name})
+                self._send_json({"service": "chonkmlx", "model": model_name,
+                                 "ui": "/ui"})
             else:
                 self._send_json({"error": {"message": "not found",
                                            "type": "invalid_request_error"}}, 404)
@@ -1235,6 +1255,7 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
         print(f"🔧 debug logging enabled: {debug_log_path} "
               f"(stall capture after {dbg_cfg['stall_s']:.0f}s; "
               f"/debug/recent, /debug/snapshot)", flush=True)
+    print(f"📊 diagnostics UI: http://{host}:{port}/ui", flush=True)
     print(f"✅ ChonkMLX server ready to receive requests at http://{host}:{port} "
           f"(model={model_name})", flush=True)
     try:

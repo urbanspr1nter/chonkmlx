@@ -189,13 +189,21 @@ class SSEKeepaliveTest(unittest.TestCase):
 
             def stats(self):
                 return {"active": 0, "queued": 0, "prefilling": 0,
-                        "debug": {"enabled": True,
+                        "status": "ok", "tp_size": 2, "tp_rank": 0,
+                        "pid": 1234, "uptime_s": 5.0,
+                        "prefill_progress": [],
+                        "debug": {"enabled": self.debug_enabled,
                                   "log_path": self.debug_log_path,
                                   "timing": self.timing.summary()}}
 
             def debug_recent(self, limit=200):
-                return {"debug": True, "events": self.timing.recent(limit),
+                return {"debug": self.debug_enabled,
+                        "events": self.timing.recent(limit),
                         "timing": self.timing.summary()}
+
+            def diagnostics_snapshot(self, limit=500):
+                return {"captured_at": 1.0, "health": self.stats(),
+                        "recent": self.timing.recent(limit)}
 
             def capture_debug_snapshot(self, tag="manual", extra=None):
                 self.captured = tag
@@ -232,9 +240,22 @@ class SSEKeepaliveTest(unittest.TestCase):
             self.assertIn("chonkmlx_debug_enabled 1", metrics)
             self.assertIn('chonkmlx_phase_ms_last{phase="vision"} 123.0',
                           metrics)
+            with urllib.request.urlopen(base + "/ui", timeout=5) as r:
+                ui = r.read().decode()
+            self.assertIn("ChonkMLX diagnostics", ui)
+            self.assertIn('id="evbody"', ui)
+            with urllib.request.urlopen(base + "/diagnostics.json", timeout=5) as r:
+                diag = json.loads(r.read())
+            self.assertEqual(diag["health"]["status"], "ok")
+            self.assertTrue(diag["recent"])
+            # Recent ring is always available; snapshot capture is debug-only.
             client.debug_enabled = False
+            with urllib.request.urlopen(
+                    base + "/debug/recent?limit=3", timeout=5) as r:
+                recent_off = json.loads(r.read())
+            self.assertFalse(recent_off["debug"])
             with self.assertRaises(urllib.error.HTTPError) as cm:
-                urllib.request.urlopen(base + "/debug/recent", timeout=5)
+                urllib.request.urlopen(base + "/debug/snapshot", timeout=5)
             self.assertEqual(cm.exception.code, 404)
         finally:
             httpd.shutdown()
