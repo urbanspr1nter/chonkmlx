@@ -40,10 +40,18 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   (`SchedulerClient._tp_exchange`) used `mx.distributed.all_gather(...).tolist()`
   on multi-hundred-MB pickled image payloads, creating multi-GiB Python-int
   lists per image request.
-- Fix: default `DEFAULT_MLX_CACHE_LIMIT_MB = 2048` applied before Engine load
-  (overridable via `--mlx-cache-limit-mb`/`CHONKMLX_MLX_CACHE_LIMIT_MB`, 0
-  disables), exposed in budget/health; `_tp_exchange` converts gathered uint32
-  buffer directly via NumPy without `.tolist()`; env example and tests updated.
+- Fix (public commit `2cac69d`): default `DEFAULT_MLX_CACHE_LIMIT_MB = 2048`
+  applied before Engine load (overridable via
+  `--mlx-cache-limit-mb`/`CHONKMLX_MLX_CACHE_LIMIT_MB`, 0 disables), exposed in
+  budget/health; `_tp_exchange` converts gathered uint32 buffer directly via
+  NumPy without `.tolist()`; env example and tests updated. Synced to both
+  Macs and deployed/restarted; startup line shows `cache_limit_mb=2048`;
+  distilled DP2 exchange test (100k uint32) and live image request passed.
+  Post-image health: active ~56.5 GB, peak ~57.4 GB, cache capped ~2.0 GB
+  (old server reached ~75.6 GB active+cache); both Macs swap low (<0.5 GB).
+  Note: repeated full cache-miss prefills are a separate client/harness
+  context-rewrite issue; server cache evicted LRU under metadata/page caps and
+  all cold prefills completed normally until the rank1 memory death.
 
 ### Prefix-cache metadata / working-set budget fix (resolved)
 - New `PagedPrefixCache` accounting: separate page budget + metadata budget
