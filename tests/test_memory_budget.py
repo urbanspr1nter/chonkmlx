@@ -8,8 +8,10 @@ import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from chonkmlx.memory import (GB, compute_budget_plan,
-                              estimate_session_bytes)
+from chonkmlx.memory import (DEFAULT_MLX_CACHE_LIMIT_MB, GB,
+                              apply_mlx_cache_limit, compute_budget_plan,
+                              estimate_session_bytes, format_budget_line,
+                              normalize_mlx_cache_limit_mb)
 
 
 def _fake_engine(gdp_heads_local=24, has_mtp=False):
@@ -43,6 +45,66 @@ class MemoryBudgetTest(unittest.TestCase):
         fixed_single = est - 10 * GB
         fixed_tp = est_tp - 10 * GB
         self.assertAlmostEqual(fixed_tp * 2, fixed_single, delta=64 * 1024)
+
+    def test_mlx_cache_limit_normalize_and_apply(self):
+        self.assertEqual(normalize_mlx_cache_limit_mb(None),
+                         DEFAULT_MLX_CACHE_LIMIT_MB)
+        self.assertEqual(normalize_mlx_cache_limit_mb(0), 0)
+        self.assertEqual(normalize_mlx_cache_limit_mb(4096), 4096)
+        self.assertEqual(normalize_mlx_cache_limit_mb(-10), 0)
+
+        class FakeMx:
+            def __init__(self):
+                self.calls = []
+
+            def set_cache_limit(self, n):
+                self.calls.append(("set", int(n)))
+
+            def clear_cache(self):
+                self.calls.append(("clear", None))
+
+        mx = FakeMx()
+        self.assertTrue(apply_mlx_cache_limit(mx, None))
+        self.assertEqual(mx.calls, [
+            ("set", DEFAULT_MLX_CACHE_LIMIT_MB * 1024 * 1024),
+            ("clear", None)])
+
+        mx0 = FakeMx()
+        self.assertTrue(apply_mlx_cache_limit(mx0, 0))
+        self.assertEqual(mx0.calls[0], ("set", 0))
+
+        class FakeMetal:
+            def __init__(self):
+                self.calls = []
+
+            def set_cache_limit(self, n):
+                self.calls.append(("set", int(n)))
+
+            def clear_cache(self):
+                self.calls.append(("clear", None))
+
+        class OldMx:
+            def __init__(self):
+                self.metal = FakeMetal()
+
+        old = OldMx()
+        self.assertTrue(apply_mlx_cache_limit(old, 512))
+        self.assertEqual(old.metal.calls, [
+            ("set", 512 * 1024 * 1024), ("clear", None)])
+
+        class BrokenMx:
+            def set_cache_limit(self, n):
+                raise RuntimeError("boom")
+
+        self.assertFalse(apply_mlx_cache_limit(BrokenMx(), 2048))
+
+    def test_budget_line_shows_cache_limit(self):
+        p = compute_budget_plan(
+            96 * GB, 32 * GB, 3 * GB, 19 * GB, 11 * GB, None, None)
+        p.update({"active_mb": 0, "peak_mb": 0, "cache_mb": 0,
+                  "mlx_cache_limit_mb": DEFAULT_MLX_CACHE_LIMIT_MB})
+        line = format_budget_line(p)
+        self.assertIn(f"cache_limit_mb={DEFAULT_MLX_CACHE_LIMIT_MB}", line)
 
     def test_auto_plan_split_and_stability(self):
         total = 96 * GB

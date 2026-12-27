@@ -34,7 +34,8 @@ from .metrics import ServerMetrics
 from .sampling import SamplingParams
 from .server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
                            DEFAULT_MTP_ROUNDS_PER_STEP, access_log_fields,
-                           clamp_max_tokens)
+                           clamp_max_tokens, pack_tp_payload,
+                           unpack_tp_words)
 from .streaming import (TOOL_PREFIX, partial_marker_suffix_len,
                         tool_calls_partial)
 
@@ -297,21 +298,15 @@ class SchedulerClient:
         if plen > 0:
             nwords = (plen + 3) // 4
             if rank == 0:
-                buf = payload + b"\x00" * (nwords * 4 - len(payload))
-                words = np.frombuffer(buf, dtype=np.uint32).copy()
+                words, _ = pack_tp_payload(payload)
             else:
                 words = np.zeros((nwords,), dtype=np.uint32)
             arr = mx.array(words)
             ga = mx.distributed.all_gather(arr, group=eng.tp_group)
             mx.eval(ga)
             if rank != 0:
-                # Convert the gathered uint32 buffer directly to NumPy bytes.
-                # Using ga.tolist() here materialized millions of Python ints
-                # for image-heavy payloads (multi-GiB transient spikes and
-                # retained CPU heaps).
-                flat = np.asarray(ga, dtype=np.uint32).reshape(-1)
-                raw = flat[:nwords].tobytes()
-                data = raw[:plen]
+                # Direct NumPy bytes: never ga.tolist() on image payloads.
+                data = unpack_tp_words(ga, nwords, plen)
         return data, stop_flag
 
     def _apply_tp_wire(self, sch, wire, records):

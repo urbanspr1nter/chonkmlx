@@ -4,12 +4,36 @@
 """Pure helpers shared by the HTTP server and unit tests."""
 from __future__ import annotations
 
+import numpy as np
+
 # Amortize the TP control-loop exchange across multiple solo MTP rounds.
 DEFAULT_MTP_ROUNDS_PER_STEP = 8
 # Model-card recommended sampling threshold (also enables stochastic MTP).
 DEFAULT_MIN_P = 0.005
 # Default maximum HTTP request body size in MB (large multi-image prompts).
 DEFAULT_MAX_BODY_MB = 1024
+
+
+def pack_tp_payload(payload: bytes):
+    """Pack arbitrary bytes into uint32 words for TP all_gather transport."""
+    plen = len(payload)
+    nwords = (plen + 3) // 4
+    if nwords == 0:
+        return np.zeros((0,), dtype=np.uint32), 0
+    buf = payload + b"\x00" * (nwords * 4 - plen)
+    return np.frombuffer(buf, dtype=np.uint32).copy(), plen
+
+
+def unpack_tp_words(gathered, nwords: int, plen: int) -> bytes:
+    """Extract rank0's payload bytes from a gathered uint32 buffer.
+
+    Converts directly through NumPy (never Python-int ``tolist()``) so large
+    image-bearing control payloads do not create multi-GiB int lists.
+    """
+    if plen <= 0:
+        return b""
+    flat = np.asarray(gathered, dtype=np.uint32).reshape(-1)
+    return flat[:int(nwords)].tobytes()[:int(plen)]
 
 
 def clamp_max_tokens(sp, n_prompt: int, max_model_len: int, minimum: int = 1):

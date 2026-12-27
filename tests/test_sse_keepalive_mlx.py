@@ -79,6 +79,77 @@ class SSEKeepaliveTest(unittest.TestCase):
              srv.resolve_budgets, srv.format_budget_line,
              srv.mlx_memory_report) = saved
 
+    def test_scheduler_client_applies_mlx_cache_limit_before_engine(self):
+        import chonkmlx.server as srv
+        from chonkmlx.config import resolve_max_model_len
+        from chonkmlx.memory import DEFAULT_MLX_CACHE_LIMIT_MB
+
+        order = []
+
+        class FakeMx:
+            def set_cache_limit(self, n):
+                order.append(("set_cache_limit", int(n)))
+
+            def clear_cache(self):
+                order.append(("clear_cache", None))
+
+        class FakePool:
+            def stats(self):
+                return {"pages_total": 1}
+
+        class FakeEngine:
+            def __init__(self, weights_dir, tokenizer_path=None,
+                         max_model_len=None, **kwargs):
+                order.append(("engine", None))
+                self.max_model_len = resolve_max_model_len(max_model_len, 1048576)
+                self.tp_size = 1
+                self.tp_rank = 0
+                self.tokenizer = object()
+                self.model = types.SimpleNamespace(kv_pool=FakePool())
+                self.mtp = None
+
+            def init_kv_pool(self, budget_mb=None):
+                pass
+
+        class FakeScheduler:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def has_work(self):
+                return False
+
+        saved = (srv.mx, srv.Engine, srv.ContinuousBatchScheduler,
+                 srv.resolve_budgets, srv.format_budget_line,
+                 srv.mlx_memory_report)
+        try:
+            srv.mx = FakeMx()
+            srv.Engine = FakeEngine
+            srv.ContinuousBatchScheduler = FakeScheduler
+            srv.resolve_budgets = lambda *a, **k: {
+                "prefix_cache_mb": 1, "max_kv_mb": 1}
+            srv.format_budget_line = lambda budget: ""
+            srv.mlx_memory_report = lambda: {
+                "active_bytes": 0, "peak_bytes": 0, "cache_bytes": 0}
+            client = srv.SchedulerClient(
+                "dummy", None, None, False, 1,
+                prefix_cache_mb=0, max_kv_mb=0)
+            client.wait_ready()
+            expected = DEFAULT_MLX_CACHE_LIMIT_MB * 1024 * 1024
+            self.assertEqual(order[:3], [
+                ("set_cache_limit", expected),
+                ("clear_cache", None),
+                ("engine", None)])
+            self.assertEqual(
+                client.memory_report.get("mlx_cache_limit_mb"),
+                DEFAULT_MLX_CACHE_LIMIT_MB)
+        finally:
+            if 'client' in locals():
+                client.stop()
+                client.thread.join(timeout=2)
+            (srv.mx, srv.Engine, srv.ContinuousBatchScheduler,
+             srv.resolve_budgets, srv.format_budget_line,
+             srv.mlx_memory_report) = saved
+
     def test_benign_disconnect_errors_are_quiet(self):
         from chonkmlx.server import ChonkHTTPServer
         srv = ChonkHTTPServer.__new__(ChonkHTTPServer)

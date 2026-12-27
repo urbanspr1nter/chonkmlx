@@ -6,12 +6,15 @@ import os
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from chonkmlx.config import resolve_max_model_len
 from chonkmlx.memory import DEFAULT_MLX_CACHE_LIMIT_MB
 from chonkmlx.server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
                                    DEFAULT_MTP_ROUNDS_PER_STEP,
-                                   access_log_fields, clamp_max_tokens)
+                                   access_log_fields, clamp_max_tokens,
+                                   pack_tp_payload, unpack_tp_words)
 
 
 class _SP:
@@ -70,6 +73,35 @@ class ServerUtilsTest(unittest.TestCase):
         with open(env_path, encoding="utf-8") as fh:
             env_example = fh.read()
         self.assertIn(f"CHONKMLX_MAX_BODY_MB={DEFAULT_MAX_BODY_MB}", env_example)
+
+    def test_tp_payload_pack_unpack_roundtrip(self):
+        for payload in (b"", b"a", b"ab", b"abc", b"abcd", b"abcde",
+                        bytes(range(256))):
+            words, plen = pack_tp_payload(payload)
+            self.assertEqual(plen, len(payload))
+            self.assertEqual(len(words), (len(payload) + 3) // 4)
+            # all_gather puts rank0's words first; rank1's follow.
+            gathered = np.concatenate([words, np.zeros_like(words)])
+            self.assertEqual(
+                unpack_tp_words(gathered, len(words), plen), payload)
+
+    def test_tp_unpack_never_calls_tolist(self):
+        payload = b"image-bytes-0123456789"
+        words, plen = pack_tp_payload(payload)
+        phrase = words.copy()
+
+        class NoToList:
+            def __array__(self, dtype=None, copy=None):
+                return np.asarray(phrase, dtype=dtype)
+
+            def tolist(self):
+                raise AssertionError("unpack_tp_words called tolist()")
+
+        combined = np.concatenate([phrase, np.zeros_like(phrase)])
+        no_tolist = NoToList()
+        no_tolist.__array__ = lambda dtype=None, copy=None: (
+            np.asarray(combined, dtype=dtype))
+        self.assertEqual(unpack_tp_words(no_tolist, len(phrase), plen), payload)
 
     def test_default_mlx_cache_limit(self):
         self.assertEqual(DEFAULT_MLX_CACHE_LIMIT_MB, 2048)

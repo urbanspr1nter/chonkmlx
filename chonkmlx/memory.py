@@ -35,6 +35,35 @@ MLX_GC_LIMIT_FRAC = 0.95
 MLX_WORKING_SET_SAFE_FRAC = 0.85
 
 
+def normalize_mlx_cache_limit_mb(limit_mb=None) -> int:
+    """Resolve an MLX buffer-cache limit in MB (None -> default, clamp >=0)."""
+    if limit_mb is None:
+        return int(DEFAULT_MLX_CACHE_LIMIT_MB)
+    return max(0, int(limit_mb))
+
+
+def apply_mlx_cache_limit(mx_module, limit_mb=None) -> bool:
+    """Apply the MLX recycled-buffer cache cap and clear existing cache.
+
+    Accepts the mx module (or a small fake in tests). Prefers the modern
+    top-level ``mx.set_cache_limit``/``mx.clear_cache`` API and falls back to
+    ``mx.metal.*`` for older MLX builds. Returns True on success.
+    """
+    limit = normalize_mlx_cache_limit_mb(limit_mb)
+    try:
+        set_limit = getattr(mx_module, "set_cache_limit", None)
+        if set_limit is None:
+            set_limit = mx_module.metal.set_cache_limit
+        clear_cache = getattr(mx_module, "clear_cache", None)
+        if clear_cache is None:
+            clear_cache = mx_module.metal.clear_cache
+        set_limit(int(limit) * MB)
+        clear_cache()
+        return True
+    except Exception:
+        return False
+
+
 def total_ram_bytes() -> int:
     try:
         if sys.platform == "darwin":
