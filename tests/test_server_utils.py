@@ -8,7 +8,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from chonkmlx.config import resolve_max_model_len
-from chonkmlx.server_utils import (DEFAULT_MIN_P, DEFAULT_MTP_ROUNDS_PER_STEP,
+from chonkmlx.server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
+                                   DEFAULT_MTP_ROUNDS_PER_STEP,
                                    access_log_fields, clamp_max_tokens)
 
 
@@ -60,6 +61,14 @@ class ServerUtilsTest(unittest.TestCase):
             SamplingParams = None
         if SamplingParams is not None:
             self.assertEqual(SamplingParams().min_p, 0.005)
+
+    def test_default_max_body_mb(self):
+        self.assertEqual(DEFAULT_MAX_BODY_MB, 1024)
+        root = os.path.join(os.path.dirname(__file__), "..")
+        env_path = os.path.join(root, "scripts", "server.env.example")
+        with open(env_path, encoding="utf-8") as fh:
+            env_example = fh.read()
+        self.assertIn(f"CHONKMLX_MAX_BODY_MB={DEFAULT_MAX_BODY_MB}", env_example)
 
     def test_access_log_timing_fields(self):
         usage = {"prompt_tokens": 100, "completion_tokens": 50,

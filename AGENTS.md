@@ -202,7 +202,8 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
     `MAX_MODEL_LEN=1048576`, `MAX_BATCH=8`, `MAX_QUEUE=256`,
     `PREFIX_CACHE_MB=18000`, `MAX_KV_MB=24000` (unified pool 42 GB = 1866
     pages), `APPROX_PREFILL=auto`, `MTP=1`, `MTP_DEPTH=3`,
-    `MTP_ROUNDS_PER_STEP=8`, `MAX_BODY_MB=512`, `DEFAULT_REASONING_EFFORT=max`,
+    `MTP_ROUNDS_PER_STEP=8`, `MAX_BODY_MB` code default 1024 (deployed server env pre-set
+    to 2048 override for next restart; running server still has old 512), `DEFAULT_REASONING_EFFORT=max`,
     `DEFAULT_MAX_TOKENS=0` (remaining context), `DEFAULT_MIN_P=0.005`,
     `SSE_KEEPALIVE_S=5` (default).
   - Startup prints config line, `✅ ChonkMLX server ready to receive requests

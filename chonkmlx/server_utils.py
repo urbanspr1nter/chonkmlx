@@ -8,6 +8,8 @@ from __future__ import annotations
 DEFAULT_MTP_ROUNDS_PER_STEP = 8
 # Model-card recommended sampling threshold (also enables stochastic MTP).
 DEFAULT_MIN_P = 0.005
+# Default maximum HTTP request body size in MB (large multi-image prompts).
+DEFAULT_MAX_BODY_MB = 1024
 
 
 def clamp_max_tokens(sp, n_prompt: int, max_model_len: int, minimum: int = 1):

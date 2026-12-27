@@ -31,8 +31,9 @@ from .engine import Engine
 from .memory import format_budget_line, mlx_memory_report, resolve_budgets
 from .metrics import ServerMetrics
 from .sampling import SamplingParams
-from .server_utils import (DEFAULT_MIN_P, DEFAULT_MTP_ROUNDS_PER_STEP,
-                           access_log_fields, clamp_max_tokens)
+from .server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
+                           DEFAULT_MTP_ROUNDS_PER_STEP, access_log_fields,
+                           clamp_max_tokens)
 from .streaming import (TOOL_PREFIX, partial_marker_suffix_len,
                         tool_calls_partial)
 
@@ -489,7 +490,7 @@ class SchedulerClient:
 
 
 def make_handler(client: SchedulerClient, model_name: str,
-                 max_body_bytes: int = 64 * 1024 * 1024,
+                 max_body_bytes: int = DEFAULT_MAX_BODY_MB * 1024 * 1024,
                  default_reasoning_effort: str | None = None,
                  default_max_tokens: int | None = None,
                  default_min_p: float = DEFAULT_MIN_P,
@@ -1177,7 +1178,8 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
           prefix_cache_mb=None, prefix_cache_min_tokens=64,
           prefill_step_tokens=256, max_kv_mb=None, max_queue=256,
           request_timeout_s=0.0, use_mtp=False, mtp_depth=3,
-          max_body_mb=64, memory_headroom_mb=None, mlx_cache_limit_mb=None,
+          max_body_mb=DEFAULT_MAX_BODY_MB, memory_headroom_mb=None,
+          mlx_cache_limit_mb=None,
           log_level="INFO", log_json=False, cold_prefill_step_tokens=None,
           vision_step_layers=1,
           mtp_rounds_per_step=DEFAULT_MTP_ROUNDS_PER_STEP,

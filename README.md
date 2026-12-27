@@ -157,7 +157,7 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   paged-pool byte capacity and a separate `prefix_metadata_mb` (15% of the pool
   budget) caps prefix snapshot GDP/conv state and token metadata. Explicit MB
   values or `0` override, capped to the working-set safe limit with a warning
-- Request validation (`400`), oversized bodies (`413`, `--max-body-mb`), queue
+- Request validation (`400`), oversized bodies (`413`, `--max-body-mb`, default 1024 MB), queue
   limits (`429`, `--max-queue`), timeouts (`--request-timeout`)
 - **Debug mode** (`--debug` / `CHONKMLX_DEBUG=1`): lightweight timing ring
   (scheduler steps, vision, prefill, MTP rounds, memory samples) exposed via

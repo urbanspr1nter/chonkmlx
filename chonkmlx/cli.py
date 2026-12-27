@@ -14,7 +14,8 @@ from pathlib import Path
 
 from .engine import Engine
 from .sampling import SamplingParams
-from .server_utils import DEFAULT_MIN_P, DEFAULT_MTP_ROUNDS_PER_STEP
+from .server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
+                           DEFAULT_MTP_ROUNDS_PER_STEP)
 
 
 def _is_converted_dir(p: Path) -> bool:
@@ -382,7 +383,7 @@ def cmd_serve(args):
         max_queue = _env_int("CHONKMLX_MAX_QUEUE", 256)
     max_body_mb = getattr(args, "max_body_mb", None)
     if max_body_mb is None:
-        max_body_mb = _env_int("CHONKMLX_MAX_BODY_MB", 64)
+        max_body_mb = _env_int("CHONKMLX_MAX_BODY_MB", DEFAULT_MAX_BODY_MB)
     headroom_mb = getattr(args, "memory_headroom_mb", None)
     if headroom_mb is None:
         hv = os.environ.get("CHONKMLX_MEMORY_HEADROOM_MB")
@@ -603,7 +604,7 @@ def build_parser():
                         "CHONKMLX_MLX_CACHE_LIMIT_MB)")
     s.add_argument("--max-body-mb", type=int, default=None,
                    help="maximum HTTP request body size in MB (default: env "
-                        "CHONKMLX_MAX_BODY_MB or 64)")
+                        f"CHONKMLX_MAX_BODY_MB or {DEFAULT_MAX_BODY_MB})")
     s.add_argument("--max-queue", type=int, default=None,
                    help="maximum queued/prefilling requests (default: env "
                         "CHONKMLX_MAX_QUEUE or 256; 0 disables)")
