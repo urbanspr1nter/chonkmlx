@@ -23,6 +23,7 @@ Production features:
 from __future__ import annotations
 
 import hashlib
+import logging
 import queue
 import time
 from collections import deque
@@ -31,6 +32,7 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from .debug import TimingRing
 from .engine import Engine, GenerationOutput, _extract_thinking
 from .memory import DEFAULT_PREFIX_METADATA_FRAC
 from .model import BatchSession, Session
@@ -39,6 +41,8 @@ from .paged_kv import PagedPrefixCache
 from .sampling import Sampler, SamplingParams
 from .tokenizer import EOS_ID
 from .vision import VisionEncodeState
+
+log = logging.getLogger("chonkmlx.batching")
 
 
 def _hash_images(images) -> tuple:
@@ -132,8 +136,12 @@ class ContinuousBatchScheduler:
                  vision_step_layers: int = 1,
                  mtp_rounds_per_step: int = 1,
                  cold_prefill_step_tokens: int | None = None,
-                 prefix_metadata_mb: int | None = None):
+                 prefix_metadata_mb: int | None = None,
+                 timing: TimingRing | None = None,
+                 debug: bool = False):
         self.engine = engine
+        self.timing = timing if timing is not None else TimingRing()
+        self.debug = bool(debug)
         self.max_batch = max(1, int(max_batch))
         self.prefill_batch_tokens = max(1, int(prefill_batch_tokens))
         self.prefill_step_tokens = max(1, int(prefill_step_tokens))
@@ -201,6 +209,27 @@ class ContinuousBatchScheduler:
             + cfg.gdp_v_head_dim * cfg.gdp_num_householder) * 2)
         self._gdp_fixed_b = n_gdp * (state_b + conv_b)
 
+    def _timing_event(self, event: str, **fields):
+        self.timing.record(event, **fields)
+        if not self.debug:
+            return
+        if event in ("submit", "step_start", "step", "mem"):
+            if event == "step" and (fields.get("duration_ms") or 0.0) < 500.0:
+                return
+        phase = fields.get("phase")
+        if (event == "phase" and phase == "mtp_round" and
+                (fields.get("duration_ms") or 0.0) < 50.0):
+            return
+        if event == "phase_start" and phase == "mtp_round":
+            return
+        parts = []
+        for k, v in fields.items():
+            if isinstance(v, float):
+                parts.append(f"{k}={v:.2f}")
+            else:
+                parts.append(f"{k}={v}")
+        log.debug("timing %s %s", event, " ".join(parts))
+
     def _estimate_kv_bytes(self, n_prompt: int, params: SamplingParams) -> int:
         alloc = self.engine._alloc_len(n_prompt, params)
         per_tok = self._dsa_base_bpt + self._mtp_base_bpt
@@ -266,6 +295,8 @@ class ContinuousBatchScheduler:
             raise ValueError(
                 f"request KV estimate {req.kv_bytes_est / (1024 * 1024):.1f} MB exceeds "
                 f"max_kv_mb {self.max_kv_bytes / (1024 * 1024):.0f}")
+        self._timing_event("submit", rid=rid, prompt_tokens=n_prompt,
+                           images=len(req.images), streaming=bool(streaming))
         self.pending.append(req)
         return req
 
@@ -345,6 +376,10 @@ class ContinuousBatchScheduler:
             req.prefill_vision_done = True
             return
         new_images = req.images[covered_images:]
+        self._timing_event("image_init", rid=req.rid,
+                           images=len(req.images), new_images=len(new_images),
+                           covered_images=covered_images,
+                           prompt_tokens=len(req.prompt_ids))
         if not new_images:
             req.prefill_vision_states = None
             req.prefill_vision_feats = None
@@ -471,6 +506,9 @@ class ContinuousBatchScheduler:
             if match_len == n:
                 req.prefill_pos = n
                 req.prefill_last_hidden = entry.last_hidden
+                self._timing_event(
+                    "prefill_start", rid=req.rid, prompt_tokens=n,
+                    prefix_reused=n, approx=False, images=len(req.images))
                 self._complete_prefill(req, entry.last_hidden)
                 return True
         # Approximate grouped prefill is only justified for a long *unprefilled*
@@ -479,6 +517,11 @@ class ContinuousBatchScheduler:
         # every snapshot derived from it.
         approx = engine._use_approx_prefill(n - start)
         req.prefill_approx = approx
+        self._timing_event(
+            "prefill_start", rid=req.rid, prompt_tokens=n,
+            prefix_reused=match_len, approx=bool(approx),
+            images=len(req.images),
+            vision_pending=bool(req.prefill_vision_states))
         if approx:
             tail = max(0, min(int(engine.approx_tail), n - start))
             req.prefill_bulk_end = n - tail
@@ -521,6 +564,13 @@ class ContinuousBatchScheduler:
         elif req.prefill_start_time:
             req.prompt_time = time.perf_counter() - req.prefill_start_time
         req.decode_start_time = time.perf_counter()
+        self._timing_event(
+            "prefill_done", rid=req.rid,
+            prompt_tokens=len(req.prompt_ids),
+            cached_tokens=int(req.prefix_tokens_reused),
+            prompt_ms=round(float(req.prompt_time) * 1000.0, 2),
+            approx=bool(req.prefill_approx),
+            images=len(req.images))
         if req.max_tokens <= 0:
             self._finish_local(req, "length")
             return
@@ -553,6 +603,20 @@ class ContinuousBatchScheduler:
             return 0, True
         used = 0
         engine = self.engine
+        t0 = time.perf_counter()
+        layer_start = None
+        total_layers = None
+        try:
+            st0 = states[req.prefill_vision_idx]
+            layer_start = int(getattr(st0, "layers_done", 0))
+            total_layers = int(getattr(st0, "total_layers", 0))
+        except Exception:
+            pass
+        self._timing_event(
+            "phase_start", phase="vision", rid=req.rid,
+            image_idx=req.prefill_vision_idx, images=len(states),
+            layer=layer_start, total_layers=total_layers,
+            prompt_tokens=len(req.prompt_ids))
         while layer_budget > 0 and req.prefill_vision_idx < len(states):
             st = states[req.prefill_vision_idx]
             remaining = st.total_layers - st.layers_done
@@ -596,6 +660,15 @@ class ContinuousBatchScheduler:
             req.prefill_vision_states = None
             req.prefill_vision_feats = None
             req.prefill_vision_done = True
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._timing_event(
+            "phase", phase="vision", rid=req.rid,
+            duration_ms=round(elapsed_ms, 2), layers=used,
+            image_idx=req.prefill_vision_idx, images=len(states),
+            done=bool(req.prefill_vision_done),
+            prompt_tokens=len(req.prompt_ids), slow=elapsed_ms >= 1000.0)
+        if used > 0:
+            self.timing.mark_progress()
         return used, req.prefill_vision_done
 
     def _advance_prefill(self, req: ScheduledRequest, budget: int):
@@ -609,6 +682,11 @@ class ContinuousBatchScheduler:
         session = req.session
         feat_table, feat_row = req.prefill_feat_table, req.prefill_feat_row
         t_adv = time.perf_counter()
+        start_pos = int(req.prefill_pos)
+        self._timing_event(
+            "phase_start", phase="prefill", rid=req.rid,
+            pos=start_pos, prompt_tokens=n,
+            approx=bool(req.prefill_approx), images=len(req.images))
         while budget > 0 and req.prefill_pos < n:
             pos = req.prefill_pos
             if req.prefill_approx and pos < req.prefill_bulk_end:
@@ -663,10 +741,30 @@ class ContinuousBatchScheduler:
                 if req.prefill_approx_flags:
                     self._set_approx_flags(session, False)
                     req.prefill_approx_flags = False
-                req.prefill_elapsed += time.perf_counter() - t_adv
+                elapsed = time.perf_counter() - t_adv
+                req.prefill_elapsed += elapsed
+                self._timing_event(
+                    "phase", phase="prefill", rid=req.rid,
+                    duration_ms=round(elapsed * 1000.0, 2),
+                    tokens=int(req.prefill_pos - start_pos),
+                    pos=int(req.prefill_pos), prompt_tokens=n,
+                    approx=bool(req.prefill_approx), images=len(req.images),
+                    slow=elapsed >= 1.0)
+                if req.prefill_pos > start_pos:
+                    self.timing.mark_progress()
                 self._complete_prefill(req, req.prefill_last_hidden)
                 return budget, True
-        req.prefill_elapsed += time.perf_counter() - t_adv
+        elapsed = time.perf_counter() - t_adv
+        req.prefill_elapsed += elapsed
+        self._timing_event(
+            "phase", phase="prefill", rid=req.rid,
+            duration_ms=round(elapsed * 1000.0, 2),
+            tokens=int(req.prefill_pos - start_pos),
+            pos=int(req.prefill_pos), prompt_tokens=n,
+            approx=bool(req.prefill_approx), images=len(req.images),
+            slow=elapsed >= 1.0)
+        if req.prefill_pos > start_pos:
+            self.timing.mark_progress()
         return budget, False
 
     def _advance_prefilling_batched(self, reqs: list[ScheduledRequest],
@@ -710,6 +808,11 @@ class ContinuousBatchScheduler:
             sessions, embeds, spans)
         mx.eval(hidden)
         elapsed = time.perf_counter() - t0
+        self._timing_event(
+            "phase", phase="prefill_batch", duration_ms=round(elapsed * 1000.0, 2),
+            tokens=int(total), requests=len(chunks), slow=elapsed >= 1.0)
+        if total > 0:
+            self.timing.mark_progress()
         for (req, pos, csz), (start, end) in zip(chunks, spans):
             req.prefill_last_hidden = hidden[end - 1:end]
             if getattr(req.session, "mtp", None) is not None:
@@ -1226,7 +1329,17 @@ class ContinuousBatchScheduler:
         state = req.mtp_state
         if state is None:
             return True
+        t0 = time.perf_counter()
+        self._timing_event("phase_start", phase="mtp_round", rid=req.rid,
+                           generated=len(req.generated))
         tokens = state.step_round()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._timing_event(
+            "phase", phase="mtp_round", rid=req.rid,
+            duration_ms=round(elapsed_ms, 2), tokens=len(tokens),
+            generated=len(req.generated), slow=elapsed_ms >= 1000.0)
+        if tokens:
+            self.timing.mark_progress()
         finished = self._process_mtp_tokens(req, tokens)
         if finished or state.done:
             if not finished:
@@ -1265,9 +1378,26 @@ class ContinuousBatchScheduler:
         Returns the number of active requests after the step. Works single-node or
         TP lockstep (both ranks must call step() with identical submissions).
         """
-        if self.engine.tp_size > 1:
-            return self._step_tp()
-        return self._step_single()
+        t0 = time.perf_counter()
+        self.timing.set_busy(True)
+        self.timing.record(
+            "step_start", active=len(self.active), queued=len(self.pending),
+            prefilling=len(self.prefilling))
+        n = 0
+        try:
+            if self.engine.tp_size > 1:
+                n = self._step_tp()
+            else:
+                n = self._step_single()
+            return n
+        finally:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._timing_event(
+                "step", duration_ms=round(elapsed_ms, 2), active_after=n,
+                active=len(self.active), queued=len(self.pending),
+                prefilling=len(self.prefilling), slow=elapsed_ms >= 1000.0)
+            self.timing.mark_progress()
+            self.timing.set_busy(bool(self.has_work()))
 
     def _step_single(self):
         """Single-node scheduler step: chunked prefill + interleaved decode/MTP."""
@@ -1650,19 +1780,42 @@ class ContinuousBatchScheduler:
         self._last_logits_reqs = list(self.active)
         return len(self.active)
 
+    @staticmethod
+    def _prefill_progress(r: ScheduledRequest) -> dict:
+        states = getattr(r, "prefill_vision_states", None)
+        vision_phase = bool(states is not None and
+                            not getattr(r, "prefill_vision_done", True))
+        vl_done = None
+        vl_total = None
+        if vision_phase:
+            try:
+                live = [st for st in states if st is not None]
+                vl_done = sum(int(getattr(st, "layers_done", 0)) for st in live)
+                vl_total = sum(int(getattr(st, "total_layers", 0)) for st in live)
+            except Exception:
+                pass
+        out = {
+            "prompt_tokens": len(r.prompt_ids),
+            "position": int(getattr(r, "prefill_pos", 0)),
+            "approx": bool(getattr(r, "prefill_approx", False)),
+            "phase": "vision" if vision_phase else "prefill",
+            "images": len(getattr(r, "images", ()) or ()),
+            "elapsed_s": round(
+                max(0.0, time.perf_counter() - r.prefill_start_time), 1)
+            if getattr(r, "prefill_start_time", None) else None,
+        }
+        if vl_done is not None:
+            out["vision_layers_done"] = vl_done
+            out["vision_layers_total"] = vl_total
+        return out
+
     def stats(self) -> dict:
         return {
             "active": self.active_count(),
             "queued": self.queued_count(),
             "prefilling": len([r for r in self.prefilling if not r.done]),
             "prefill_progress": [
-                {"prompt_tokens": len(r.prompt_ids),
-                 "position": int(getattr(r, "prefill_pos", 0)),
-                 "approx": bool(getattr(r, "prefill_approx", False)),
-                 "elapsed_s": round(
-                     max(0.0, time.perf_counter() - r.prefill_start_time), 1)
-                 if getattr(r, "prefill_start_time", None) else None}
-                for r in self.prefilling if not r.done
+                self._prefill_progress(r) for r in self.prefilling if not r.done
             ],
             "kv_used_mb": round(self._kv_used_bytes() / (1024 * 1024), 2),
             "kv_budget_mb": round(self.max_kv_bytes / (1024 * 1024), 1) if self.max_kv_bytes else 0.0,

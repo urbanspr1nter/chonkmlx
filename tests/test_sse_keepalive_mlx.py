@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 import urllib.request
 from http.server import HTTPServer
 
@@ -164,6 +165,77 @@ class SSEKeepaliveTest(unittest.TestCase):
                 self.assertEqual(data_lines[-1], "[DONE]")
                 self.assertTrue(any("OK" in d for d in data_lines[:-1]),
                                 f"{path}: token missing in {lines!r}")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+    def test_debug_endpoints_and_startup_metadata(self):
+        from chonkmlx.debug import TimingRing
+        from chonkmlx.metrics import ServerMetrics
+
+        class FakeClient:
+            max_model_len = 8192
+            debug_enabled = True
+            debug_log_path = "/tmp/chonkmlx-debug-test.log"
+            debug_log_dir = "/tmp"
+
+            def __init__(self):
+                self.metrics = ServerMetrics()
+                self.timing = TimingRing()
+                self.timing.record("phase", phase="vision",
+                                   duration_ms=123.0, layers=1)
+                self.captured = None
+
+            def stats(self):
+                return {"active": 0, "queued": 0, "prefilling": 0,
+                        "debug": {"enabled": True,
+                                  "log_path": self.debug_log_path,
+                                  "timing": self.timing.summary()}}
+
+            def debug_recent(self, limit=200):
+                return {"debug": True, "events": self.timing.recent(limit),
+                        "timing": self.timing.summary()}
+
+            def capture_debug_snapshot(self, tag="manual", extra=None):
+                self.captured = tag
+                return {"dir": "/tmp/snap", "files": ["meta.json"]}
+
+            def log_access(self, *args, **kwargs):
+                pass
+
+        client = FakeClient()
+        handler = make_handler(client, "test-model", sse_keepalive_s=0.05)
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with urllib.request.urlopen(base + "/health", timeout=5) as r:
+                health = json.loads(r.read())
+            self.assertTrue(health["debug"]["enabled"])
+            self.assertEqual(health["debug"]["log_path"],
+                             "/tmp/chonkmlx-debug-test.log")
+            self.assertIn("vision", health["debug"]["timing"]["phases"])
+            with urllib.request.urlopen(
+                    base + "/debug/recent?limit=5", timeout=5) as r:
+                recent = json.loads(r.read())
+            self.assertTrue(recent["debug"])
+            self.assertTrue(recent["events"])
+            with urllib.request.urlopen(base + "/debug/snapshot", timeout=5) as r:
+                snap = json.loads(r.read())
+            self.assertTrue(snap["ok"])
+            self.assertEqual(client.captured, "manual")
+            with urllib.request.urlopen(base + "/metrics", timeout=5) as r:
+                metrics = r.read().decode()
+            self.assertIn("chonkmlx_debug_enabled 1", metrics)
+            self.assertIn('chonkmlx_phase_ms_last{phase="vision"} 123.0',
+                          metrics)
+            client.debug_enabled = False
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(base + "/debug/recent", timeout=5)
+            self.assertEqual(cm.exception.code, 404)
         finally:
             httpd.shutdown()
             httpd.server_close()

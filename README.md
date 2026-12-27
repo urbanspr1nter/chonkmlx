@@ -159,6 +159,12 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   values or `0` override, capped to the working-set safe limit with a warning
 - Request validation (`400`), oversized bodies (`413`, `--max-body-mb`), queue
   limits (`429`, `--max-queue`), timeouts (`--request-timeout`)
+- **Debug mode** (`--debug` / `CHONKMLX_DEBUG=1`): lightweight timing ring
+  (scheduler steps, vision, prefill, MTP rounds, memory samples) exposed via
+  `/health`, `/metrics`, and `/debug/recent`; persistent debug log under
+  `~/.chonkmlx/logs/` (path printed at startup and in `/health.debug.log_path`);
+  opt-in non-destructive stall snapshots (`/debug/snapshot` and automatic after
+  `--debug-stall-s`, default 30s)
 - Defaults for omitted fields: `--default-reasoning-effort`,
   `--default-max-tokens` (`0`/unset = no completion cap, remaining context),
   `--default-min-p`; JSON access logs via `--log-json`

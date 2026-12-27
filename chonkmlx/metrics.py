@@ -53,6 +53,35 @@ class ServerMetrics:
             st = client.stats()
         except Exception:
             st = {}
+        dbg = st.get("debug") or {}
+        self._metric(lines, "chonkmlx_debug_enabled", 1 if dbg.get("enabled") else 0)
+        timing = dbg.get("timing") or {}
+        if timing:
+            self._metric(lines, "chonkmlx_timing_ring_entries",
+                         timing.get("ring_entries", 0))
+            self._metric(lines, "chonkmlx_timing_ring_capacity",
+                         timing.get("ring_capacity", 0))
+            self._metric(lines, "chonkmlx_timing_busy",
+                         1 if timing.get("busy") else 0)
+            self._metric(lines, "chonkmlx_last_progress_age_s",
+                         timing.get("last_progress_age_s", 0.0))
+            self._metric(lines, "chonkmlx_debug_slow_events_total",
+                         timing.get("slow_events", 0))
+            step = timing.get("step_ms") or {}
+            for key in ("last_ms", "p50_ms", "p90_ms", "p99_ms", "max_ms"):
+                if step:
+                    self._metric(lines, f"chonkmlx_scheduler_step_ms_{key[:-3]}",
+                                 step.get(key, 0.0))
+            phases = timing.get("phases") or {}
+            for ph, stph in sorted(phases.items()):
+                for key in ("last_ms", "p90_ms", "max_ms"):
+                    self._metric(
+                        lines, f"chonkmlx_phase_ms_{key[:-3]}",
+                        stph.get(key, 0.0), {"phase": ph})
+            counts = timing.get("counts") or {}
+            if "image_init" in counts:
+                self._metric(lines, "chonkmlx_image_requests_total",
+                             counts.get("image_init", 0))
         self._metric(lines, "chonkmlx_active_requests", st.get("active", 0))
         self._metric(lines, "chonkmlx_queued_requests", st.get("queued", 0))
         self._metric(lines, "chonkmlx_prefilling_requests", st.get("prefilling", 0))

@@ -107,8 +107,9 @@ _GLOBAL_VALUE_FLAGS = {
     "-m", "--model", "--weights", "--tokenizer", "--max-model-len",
     "--approx-prefill", "--approx-threshold", "--approx-group-size",
     "--approx-reps", "--approx-tail", "--prefill-chunk-size", "--mtp-depth",
+    "--debug-log-dir", "--debug-stall-s",
 }
-_GLOBAL_BOOL_FLAGS = {"--use-mtp", "--strip-reasoning"}
+_GLOBAL_BOOL_FLAGS = {"--use-mtp", "--strip-reasoning", "--debug"}
 
 
 def _normalize_argv(argv):
@@ -432,6 +433,11 @@ def cmd_serve(args):
     strip_reasoning = bool(getattr(args, "strip_reasoning", False)) or _env_bool(
         "CHONKMLX_STRIP_REASONING", False)
     preserve_reasoning = not strip_reasoning
+    from .debug import resolve_debug_config
+    dbg = resolve_debug_config(
+        debug=bool(getattr(args, "debug", False)),
+        log_dir=getattr(args, "debug_log_dir", None),
+        stall_s=getattr(args, "debug_stall_s", None))
     serve(args.weights, args.tokenizer, host=args.host, port=args.port,
           max_model_len=max_model_len, max_batch=max_batch,
           prefix_cache_mb=prefix_mb,
@@ -454,7 +460,10 @@ def cmd_serve(args):
           default_max_tokens=default_max_tokens,
           default_min_p=default_min_p,
           preserve_reasoning=preserve_reasoning,
-          sse_keepalive_s=sse_keepalive)
+          sse_keepalive_s=sse_keepalive,
+          debug=dbg["enabled"],
+          debug_log_dir=dbg["log_dir"],
+          debug_stall_s=dbg["stall_s"])
 
 
 def cmd_bench(args):
@@ -534,6 +543,13 @@ def build_parser():
     ap.add_argument("--approx-tail", type=int, default=32,
                     help="final prompt tokens processed with exact T=1 sparse path")
     ap.add_argument("--prefill-chunk-size", type=int, default=2048)
+    ap.add_argument("--debug", action="store_true", default=False,
+                    help="enable server debug timing ring, persistent debug log, "
+                         "and stall diagnostics")
+    ap.add_argument("--debug-log-dir", default=None,
+                    help="debug log directory (default: ~/.chonkmlx/logs)")
+    ap.add_argument("--debug-stall-s", type=float, default=None,
+                    help="stall capture threshold seconds (default 30; 0 disables)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     g = sub.add_parser("generate", help="generate from a prompt")

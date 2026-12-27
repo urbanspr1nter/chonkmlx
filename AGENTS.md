@@ -35,6 +35,34 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   startup: active ~50.8 GiB, cache ~5.4 GiB; cached chat follow-up reports
   `page_used_mb=22.5`, `metadata_used_mb=13.55`, `used_mb=36.05`.
 
+### Debug mode added (Dec 26 2026 ~20:05 PST, built locally; deploy after live session)
+
+- New `chonkmlx/debug.py`: thread-safe `TimingRing` (bounded 512 events, cumulative
+  counts, step/phase p50/p90/p99/max, progress/busy tracking), persistent debug
+  logger, diagnostics capture, and non-destructive stall watcher.
+- CLI/env: `--debug` / `CHONKMLX_DEBUG=1`, `--debug-log-dir` /
+  `CHONKMLX_DEBUG_LOG_DIR` / `CHONKMLX_LOG_DIR` (default `~/.chonkmlx/logs`),
+  `--debug-stall-s` / `CHONKMLX_DEBUG_STALL_S` (default 30s, 0 disables
+  watcher). Working with `scripts/tp2_server_entry.py` via env.
+- Debug log: `chonkmlx-r<rank>-<timestamp>.log` under log dir; console keeps
+  requested log level while file gets DEBUG. Path printed in startup banner
+  (`🔧 debug logging enabled: ...`) and `/health.debug.log_path`.
+- Instrumentation (`chonkmlx/batching.py`): timing ring added to scheduler
+  (`submit`, `image_init`, `prefill_start`, `prefill_done`, phase events for
+  `vision`, `prefill`, `prefill_batch`, `mtp_round`, `step`/`step_start`).
+  `prefill_progress` now includes `phase` (`vision`/`prefill`), `images`, and
+  `vision_layers_done/total` when applicable.
+- Observability: `/health.debug.timing` summary; `/metrics` adds debug enabled,
+  ring/busy/progress, step/phase latency gauges, slow-event and image-request
+  counters; `GET /debug/recent?limit=N` returns ring events; `GET /debug/snapshot`
+  writes health/timing/system/sample diagnostics to timestamped dir. Watcher
+  records memory every 5s and on busy + no progress >= stall_s captures once per
+  stall episode (does not kill/restart).
+- Validation so far: pure tests 25 (new `tests/test_debug_timing.py`,
+  `test_metrics.py` debug metrics); MLX endpoint test added to
+  `tests/test_sse_keepalive_mlx.py` to run after server session / at deployment.
+  Not synced to Macs yet; live TP2 server continues untouched on prior code.
+
 ## Current triage — TP2 fence degradation RECURRED on fixed lib (Dec 26 2026 ~17:45 PST)
 
 ### Immediate state (preserve for debugging)

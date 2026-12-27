@@ -17,11 +17,15 @@ import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import mlx.core as mx
 import numpy as np
 
 from .batching import ContinuousBatchScheduler
+from .debug import (TimingRing, capture_diagnostics, configure_logging,
+                    default_debug_log_dir, resolve_debug_config,
+                    start_debug_watcher)
 from .engine import Engine
 from .memory import format_budget_line, mlx_memory_report, resolve_budgets
 from .metrics import ServerMetrics
@@ -112,7 +116,8 @@ class SchedulerClient:
                  log_json=False, cold_prefill_step_tokens=None,
                  vision_step_layers=1,
                  mtp_rounds_per_step=DEFAULT_MTP_ROUNDS_PER_STEP,
-                 preserve_reasoning=True):
+                 preserve_reasoning=True, debug=False, debug_log_path=None,
+                 debug_log_dir=None, debug_stall_s=0.0):
         self.weights_dir = weights_dir
         self.tokenizer_path = tokenizer_path
         self.max_model_len = max_model_len
@@ -136,6 +141,12 @@ class SchedulerClient:
         self.mlx_cache_limit_mb = mlx_cache_limit_mb
         self.log_json = bool(log_json)
         self.preserve_reasoning = bool(preserve_reasoning)
+        self.debug_enabled = bool(debug)
+        self.debug_log_path = debug_log_path
+        self.debug_log_dir = (str(debug_log_dir) if debug_log_dir
+                              else str(default_debug_log_dir()))
+        self.debug_stall_s = float(debug_stall_s or 0.0)
+        self.timing = TimingRing()
         self.metrics = ServerMetrics()
         self.memory_report = {}
         self.resolved_budget = {}
@@ -197,12 +208,17 @@ class SchedulerClient:
                 request_timeout_s=self.request_timeout_s,
                 cold_prefill_step_tokens=self.cold_prefill_step_tokens,
                 vision_step_layers=self.vision_step_layers,
-                mtp_rounds_per_step=self.mtp_rounds_per_step)
+                mtp_rounds_per_step=self.mtp_rounds_per_step,
+                timing=self.timing, debug=self.debug_enabled)
             self.engine = eng
             self.tokenizer = eng.tokenizer
             self.scheduler = sch
             self._tp_rank = eng.tp_rank
             self._tp_size = eng.tp_size
+            self.timing.record(
+                "server_ready", rank=int(eng.tp_rank),
+                tp_size=int(eng.tp_size),
+                max_model_len=int(eng.max_model_len))
             self._refresh_memory()
             self.ready.set()
             if eng.tp_size > 1:
@@ -419,7 +435,40 @@ class SchedulerClient:
             st["memory"] = dict(self.memory_report)
         st["tp_size"] = self._tp_size
         st["tp_rank"] = self._tp_rank
+        st["debug"] = {
+            "enabled": bool(self.debug_enabled),
+            "log_path": self.debug_log_path,
+            "log_dir": self.debug_log_dir,
+            "stall_s": self.debug_stall_s,
+            "timing": self.timing.summary(),
+        }
         return st
+
+    def debug_recent(self, limit: int = 200):
+        return {
+            "debug": bool(self.debug_enabled),
+            "log_path": self.debug_log_path,
+            "log_dir": self.debug_log_dir,
+            "events": self.timing.recent(limit),
+            "timing": self.timing.summary(),
+        }
+
+    def capture_debug_snapshot(self, tag: str = "manual", extra=None):
+        if not self.debug_enabled:
+            return None
+        try:
+            st = self.stats()
+            info = capture_diagnostics(
+                self.debug_log_dir, tag=tag, client_stats=st,
+                recent=self.timing.recent(), pid=os.getpid(),
+                sample=True, extra=extra)
+            self.timing.record(
+                "debug_snapshot", tag=tag, dir=info["dir"], slow=False)
+            log.warning("debug snapshot tag=%s dir=%s", tag, info["dir"])
+            return info
+        except Exception:
+            log.exception("debug snapshot failed")
+            return None
 
     def stop(self):
         self.stop_event.set()
@@ -537,18 +586,41 @@ def make_handler(client: SchedulerClient, model_name: str,
 
         def do_GET(self):
             self._begin_req()
-            if self.path in ("/health", "/v1/health", "/healthz", "/readyz"):
+            req_path = urlparse(self.path).path
+            if req_path in ("/health", "/v1/health", "/healthz", "/readyz"):
                 body = {"status": "ok"}
                 body.update(client.stats())
                 self._send_json(body)
-            elif self.path == "/metrics":
+            elif req_path == "/metrics":
                 self._send_text(client.metrics.render(client))
-            elif self.path in ("/v1/models", "/models"):
+            elif req_path in ("/debug/recent", "/debug/recent/"):
+                if not getattr(client, "debug_enabled", False):
+                    self._send_json({"error": {"message": "debug mode is not enabled",
+                                               "type": "invalid_request_error"}}, 404)
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    limit = int(qs.get("limit", ["200"])[0])
+                except Exception:
+                    limit = 200
+                self._send_json(client.debug_recent(limit=max(1, min(limit, 2000))))
+            elif req_path in ("/debug/snapshot", "/debug/snapshot/"):
+                if not getattr(client, "debug_enabled", False):
+                    self._send_json({"error": {"message": "debug mode is not enabled",
+                                               "type": "invalid_request_error"}}, 404)
+                    return
+                info = client.capture_debug_snapshot(tag="manual")
+                if info is None:
+                    self._send_json({"error": {"message": "snapshot failed",
+                                               "type": "server_error"}}, 500)
+                else:
+                    self._send_json({"ok": True, "snapshot": info})
+            elif req_path in ("/v1/models", "/models"):
                 self._send_json({"object": "list", "data": [{
                     "id": model_name, "object": "model", "created": int(time.time()),
                     "owned_by": "chonkmlx",
                 }]})
-            elif self.path == "/":
+            elif req_path == "/":
                 self._send_json({"service": "chonkmlx", "model": model_name})
             else:
                 self._send_json({"error": {"message": "not found",
@@ -1088,10 +1160,15 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
           vision_step_layers=1,
           mtp_rounds_per_step=DEFAULT_MTP_ROUNDS_PER_STEP,
           default_reasoning_effort=None, default_max_tokens=None,
-          default_min_p=DEFAULT_MIN_P, preserve_reasoning=True, sse_keepalive_s=5.0):
-    level = getattr(logging, str(log_level).upper(), logging.INFO)
-    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(message)s",
-                        force=True)
+          default_min_p=DEFAULT_MIN_P, preserve_reasoning=True, sse_keepalive_s=5.0,
+          debug=False, debug_log_dir=None, debug_stall_s=None):
+    dbg_cfg = resolve_debug_config(
+        debug=debug, log_dir=debug_log_dir, stall_s=debug_stall_s)
+    rank_hint = os.environ.get("MLX_RANK")
+    rank_hint = int(rank_hint) if (rank_hint or "").isdigit() else None
+    debug_log_path = configure_logging(
+        dbg_cfg["enabled"], dbg_cfg["log_dir"], level_name=log_level,
+        rank=rank_hint)
     client = SchedulerClient(
         weights_dir, tokenizer_path, max_model_len, verbose, max_batch,
         prefix_cache_mb=prefix_cache_mb,
@@ -1107,9 +1184,19 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
         cold_prefill_step_tokens=cold_prefill_step_tokens,
         vision_step_layers=vision_step_layers,
         mtp_rounds_per_step=mtp_rounds_per_step,
-        preserve_reasoning=preserve_reasoning)
+        preserve_reasoning=preserve_reasoning,
+        debug=dbg_cfg["enabled"],
+        debug_log_path=debug_log_path,
+        debug_log_dir=dbg_cfg["log_dir"],
+        debug_stall_s=dbg_cfg["stall_s"])
     client.wait_ready()
+    if dbg_cfg["enabled"] and dbg_cfg["stall_s"] > 0:
+        start_debug_watcher(client, dbg_cfg["stall_s"], client.stop_event)
     if client._tp_size > 1 and client._tp_rank != 0:
+        if debug_log_path:
+            print(f"🔧 debug logging enabled: {debug_log_path} "
+                  f"(stall capture after {dbg_cfg['stall_s']:.0f}s)",
+                  flush=True)
         try:
             while client.thread.is_alive():
                 client.thread.join(timeout=1.0)
@@ -1144,6 +1231,10 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
           f"default_max_tokens={'context' if default_max_tokens is None else default_max_tokens} "
           f"default_min_p={default_min_p} preserve_reasoning={preserve_reasoning} "
           f"sse_keepalive_s={sse_keepalive_s}", flush=True)
+    if debug_log_path:
+        print(f"🔧 debug logging enabled: {debug_log_path} "
+              f"(stall capture after {dbg_cfg['stall_s']:.0f}s; "
+              f"/debug/recent, /debug/snapshot)", flush=True)
     print(f"✅ ChonkMLX server ready to receive requests at http://{host}:{port} "
           f"(model={model_name})", flush=True)
     try:
