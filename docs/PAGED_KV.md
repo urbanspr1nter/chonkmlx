@@ -85,13 +85,18 @@ When the refcount is one, the active session writes directly.
 
 ### Eviction
 
-The page pool is the single physical memory bound. When `alloc_page()` has no
+The page pool is the single physical KV bound. When `alloc_page()` has no
 free page it calls the prefix cache's LRU eviction callback, which drops an
 entry and releases its page references. Pages still referenced by active
 sessions stay alive until the session finishes; when the last reference goes
-away the page returns to the free list. `max_kv_mb` still bounds request
-admission estimates and `prefix_cache_mb` caps the logical snapshot accounting,
-but neither is a separate physical copy of the KV pool.
+away the page returns to the free list.
+
+Prefix entries also retain GDP recurrent/conv state arrays, `last_hidden`, and
+a token-id array outside the pool (~13.5 MiB per entry at TP2). `PagedPrefixCache`
+tracks those as `metadata_used_mb` and evicts LRU entries independently when
+the metadata budget (`metadata_budget_mb`, planned as `prefix_metadata_mb`) is
+exceeded, so high prefix-hit workloads cannot accumulate unbounded memory
+outside the pool.
 
 ### In-place pool writes
 
@@ -184,16 +189,25 @@ prefill wall time.
 ## Memory budget
 
 The server constructs one pool for both live and cached KV. The configured
-`max_kv_mb + prefix_cache_mb` is the pool byte budget (the hot server config
-uses `24000 + 18000 = 42 GB` on a 96 GB Mac). On a 9-slot (MTP) pool that is
-1,866 pages ≈ 3.82M tokens of total live+cached capacity, versus the old
-10.8 GB prefix budget that held only three 250k-token copied snapshots.
-In paged mode the physical page pool is the single cache-capacity bound:
+`max_kv_mb + prefix_cache_mb` is the pool byte capacity (for example the hot
+server config requests `24000 + 18000`), and a separate metadata cap
+(`prefix_metadata_mb`, default 15% of the effective pool budget) bounds GDP /
+conv-state snapshots and token arrays retained by prefix entries. On a 9-slot
+(MTP) pool, 42 GB is 1,866 pages ≈ 3.82M tokens of live+cached KV.
+
 `PagedPrefixCache` charges each **unique physical page referenced by cached
-entries once** (not once per entry, since entries share page refs), and its
-LRU budget is the pool capacity. `prefix_cache_mb` still controls whether the
-prefix cache is enabled (`0` disables it) and contributes to the pool budget
-(`max_kv_mb + prefix_cache_mb`); `max_kv_mb` still bounds admission estimates.
+entries once** (not once per entry, since entries share page refs) against the
+page budget, and bills each entry's snapshot metadata against the metadata
+budget. Both budgets participate in LRU eviction; `/health` reports
+`page_used_mb`, `metadata_used_mb`, `used_mb`, and the corresponding budgets.
+
+The memory planner (`chonkmlx/memory.py`) reads MLX's
+`max_recommended_working_set_size` and keeps planned active memory (base model
++ vision reserve + pool + metadata) below 85% of MLX's allocator GC limit
+(`0.95 * recommendedMaxWorkingSetSize`). Explicit `max_kv_mb` /
+`prefix_cache_mb` requests that exceed this cap are scaled down with a warning
+so the buffer-cache GC cliff is not triggered; `prefix_cache_mb=0` still
+disables the prefix cache and `max_kv_mb` still bounds admission estimates.
 If `Engine` is used directly without an explicit budget it sizes the pool from
 `max_model_len` and the available-memory plan.
 
@@ -210,6 +224,9 @@ If `Engine` is used directly without an explicit budget it sizes the pool from
   complete in 0.1–0.3s.
 - Pool operational check: 42 GB pool starts with the TP2 server in ~6s; live
   hits show shared pages and no evictions at small concurrency.
+- Memory-leak regression: 641 retained GDP snapshots accounted 8.48 GiB
+  metadata with only one shared physical page; metadata accounting now evicts
+  entries and the planner caps pool+metadata below the MLX working-set limit.
 
 ## Known limits / next tuning
 

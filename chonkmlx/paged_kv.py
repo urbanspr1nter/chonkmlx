@@ -21,6 +21,7 @@ import numpy as np
 import mlx.core as mx
 
 from . import kernels as K
+from .memory import DEFAULT_PREFIX_METADATA_FRAC
 
 PAGE_SIZE = 2048
 
@@ -284,7 +285,28 @@ def write_pool_range(pool: PagePool, slot: int, table: PageTable,
     return write_pool_rows(pool, slot, rows, k, v, idx)
 
 
-@dataclass
+def _obj_nbytes(obj) -> int:
+    """Best-effort byte size of an MLX/NumPy array or nested container."""
+    if obj is None:
+        return 0
+    nb = getattr(obj, "nbytes", None)
+    if isinstance(nb, (int, np.integer)):
+        return int(nb)
+    if isinstance(obj, dict):
+        return sum(_obj_nbytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_obj_nbytes(v) for v in obj)
+    return 0
+
+
+def snapshot_metadata_bytes(tokens_arr, snap: dict) -> int:
+    """Bytes retained per snapshot outside the paged KV pool."""
+    return (_obj_nbytes(tokens_arr)
+            + _obj_nbytes(snap.get("last_hidden"))
+            + _obj_nbytes(snap.get("gdp")))
+
+
+@dataclass(eq=False)
 class PagedPrefixEntry:
     tokens: np.ndarray
     length: int
@@ -296,20 +318,36 @@ class PagedPrefixEntry:
     has_mtp: bool
     image_hashes: tuple = ()
     last_used: int = 0
+    meta_bytes: int = 0
 
 
 class PagedPrefixCache:
-    """LRU block prefix cache whose snapshots reference pooled pages."""
+    """LRU block prefix cache whose snapshots reference pooled pages.
+
+    The page budget bounds unique pooled pages; metadata_budget bounds the
+    per-entry GDP/conv state, last_hidden and token arrays retained outside the
+    pool. Both are charged during insertion and LRU eviction.
+    """
 
     def __init__(self, pool: PagePool, budget_mb: int = 4096,
-                 min_tokens: int = 64):
+                 min_tokens: int = 64, metadata_budget_mb: int | None = None):
         self.pool = pool
-        self.budget_bytes = max(0, int(budget_mb)) * 1024 * 1024
+        self.page_budget_bytes = max(0, int(budget_mb)) * 1024 * 1024
+        if metadata_budget_mb is None:
+            if self.page_budget_bytes > 0:
+                metadata_budget_mb = max(
+                    64, int(round(int(budget_mb) * DEFAULT_PREFIX_METADATA_FRAC)))
+            else:
+                metadata_budget_mb = 0
+        self.metadata_budget_bytes = max(0, int(metadata_budget_mb)) * 1024 * 1024
+        self.budget_bytes = self.page_budget_bytes + self.metadata_budget_bytes
         self.min_tokens = max(0, int(min_tokens))
         self.entries: list[PagedPrefixEntry] = []
         # Unique physical pages currently referenced by cache entries (a page
         # shared by multiple entries is charged once, not once per entry).
         self._page_counts: dict[int, int] = {}
+        self._page_bytes = 0
+        self._metadata_bytes = 0
         self.bytes = 0
         self._clock = 0
         self._lock = threading.RLock()
@@ -320,26 +358,37 @@ class PagedPrefixCache:
         self._evictions = 0
         self._skipped = 0
         self._lookup_entries = 0
-        if self.budget_bytes > 0:
+        if self.page_budget_bytes > 0:
             pool.set_evict_callback(self._pool_evict_locked)
 
     @property
     def enabled(self) -> bool:
-        return self.budget_bytes > 0
+        return self.page_budget_bytes > 0
 
     def _remove_entry_locked(self, e: PagedPrefixEntry):
-        self.entries.remove(e)
+        idx = None
+        for i, item in enumerate(self.entries):
+            if item is e:
+                idx = i
+                break
+        if idx is None:
+            return
+        self.entries.pop(idx)
         bpp = self.pool.bytes_per_page
         for pid in e.page_ids:
             cnt = self._page_counts.get(pid, 0)
             if cnt <= 1:
                 self._page_counts.pop(pid, None)
-                self.bytes -= bpp
+                self._page_bytes -= bpp
             else:
                 self._page_counts[pid] = cnt - 1
+        self._metadata_bytes -= int(e.meta_bytes)
+        if self._page_bytes < 0:
+            self._page_bytes = 0
+        if self._metadata_bytes < 0:
+            self._metadata_bytes = 0
+        self.bytes = self._page_bytes + self._metadata_bytes
         self.pool.release_pages(e.page_ids)
-        if self.bytes < 0:
-            self.bytes = 0
 
     def _pool_evict_locked(self) -> bool:
         with self._lock:
@@ -411,36 +460,52 @@ class PagedPrefixCache:
         img_h = tuple(image_hashes or ())
         bpp = self.pool.bytes_per_page
         nbytes = int(len(page_ids) * bpp)
+        meta_bytes = snapshot_metadata_bytes(arr, snap)
         with self._lock:
-            for idx, e in enumerate(list(self.entries)):
+            temp_held = False
+            # Replace an identical entry before checking/evicting budget.
+            for e in list(self.entries):
                 if (e.length == length and e.tokens.shape[0] == length and
                         e.image_hashes == img_h and
                         np.array_equal(e.tokens, arr)):
+                    # Keep the new snapshot's pages alive while removing the
+                    # old entry (they may be the same pages and this may be
+                    # their only reference).
+                    self.pool.retain_pages(page_ids)
+                    temp_held = True
                     self._remove_entry_locked(e)
                     break
-            while self.entries and self.budget_bytes > 0:
+            while True:
                 additional = sum(
                     bpp for pid in set(page_ids)
                     if pid not in self._page_counts)
-                if self.bytes + additional <= self.budget_bytes:
+                fits_pages = (self._page_bytes + additional <=
+                              self.page_budget_bytes)
+                fits_meta = (self._metadata_bytes + meta_bytes <=
+                             self.metadata_budget_bytes)
+                if fits_pages and fits_meta:
                     break
+                if not self.entries:
+                    if temp_held:
+                        self.pool.release_pages(page_ids)
+                    self._skipped += 1
+                    return None
                 self._evict_lru_locked()
-            additional = sum(
-                bpp for pid in set(page_ids) if pid not in self._page_counts)
-            if self.budget_bytes > 0 and self.bytes + additional > self.budget_bytes:
-                self._skipped += 1
-                return None
-            self.pool.retain_pages(page_ids)
+            if not temp_held:
+                self.pool.retain_pages(page_ids)
             for pid in page_ids:
                 self._page_counts[pid] = self._page_counts.get(pid, 0) + 1
-            self.bytes += additional
+            self._page_bytes += additional
+            self._metadata_bytes += meta_bytes
+            self.bytes = self._page_bytes + self._metadata_bytes
             self._clock += 1
             entry = PagedPrefixEntry(
                 tokens=arr, length=length, page_ids=page_ids,
                 gdp=snap["gdp"], last_hidden=snap["last_hidden"],
                 nbytes=nbytes, has_indexer=bool(snap.get("has_indexer", True)),
                 has_mtp=bool(snap.get("has_mtp", False)),
-                image_hashes=img_h, last_used=self._clock)
+                image_hashes=img_h, last_used=self._clock,
+                meta_bytes=meta_bytes)
             self.entries.append(entry)
             self._stored += 1
             return entry
@@ -465,6 +530,14 @@ class PagedPrefixCache:
             return {
                 "enabled": self.enabled,
                 "budget_mb": round(self.budget_bytes / (1024 * 1024), 1),
+                "page_budget_mb": round(
+                    self.page_budget_bytes / (1024 * 1024), 1),
+                "page_used_mb": round(
+                    self._page_bytes / (1024 * 1024), 2),
+                "metadata_budget_mb": round(
+                    self.metadata_budget_bytes / (1024 * 1024), 1),
+                "metadata_used_mb": round(
+                    self._metadata_bytes / (1024 * 1024), 2),
                 "used_mb": round(self.bytes / (1024 * 1024), 2),
                 "entries": len(self.entries),
                 "mtp_entries": sum(1 for e in self.entries if e.has_mtp),

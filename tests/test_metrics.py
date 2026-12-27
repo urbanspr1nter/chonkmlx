@@ -20,7 +20,9 @@ class MetricsTest(unittest.TestCase):
             "active": 1, "queued": 2, "prefilling": 0,
             "kv_used_mb": 12.5, "kv_budget_mb": 16000.0,
             "prefix_cache": {"entries": 2, "mtp_entries": 1, "used_mb": 3.0,
-                             "budget_mb": 4000.0, "hits": 4, "misses": 1,
+                             "budget_mb": 4000.0, "page_used_mb": 2.0,
+                             "metadata_used_mb": 1.0, "metadata_budget_mb": 600.0,
+                             "hits": 4, "misses": 1,
                              "evictions": 0, "reused_tokens": 100},
             "mtp": {"enabled": True, "solo_requests": 2, "solo_tokens": 8,
                     "last_stats": {"rounds": 1, "proposed": 3, "accepted": 2}},
@@ -34,6 +36,8 @@ class MetricsTest(unittest.TestCase):
         self.assertIn("chonkmlx_mtp_enabled 1", out)
         self.assertIn("chonkmlx_mtp_last_accepted 2", out)
         self.assertIn("chonkmlx_memory_total_ram_mb 96000", out)
+        self.assertIn("chonkmlx_prefix_cache_metadata_used_mb 1.0", out)
+        self.assertIn("chonkmlx_prefix_cache_metadata_budget_mb 600.0", out)
 
 
 if __name__ == "__main__":

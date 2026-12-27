@@ -152,9 +152,11 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   hands off to regular continuous batching when another request arrives,
   resuming when the batch drains to one
 - **Memory budgets**: `--max-kv-mb` / `--prefix-cache-mb` default to `auto`
-  (RAM minus weights/vision reserve/headroom, ~75/25 split with a one-session
-  floor); their sum is the unified paged-pool byte budget, while the prefix
-  value also caps logical cache metadata. Explicit MB values or `0` override
+  (bounded by RAM minus weights/vision/headroom and 85% of MLX's working-set
+  GC limit, ~75/25 split with a one-session floor); their sum is the unified
+  paged-pool byte capacity and a separate `prefix_metadata_mb` (15% of the pool
+  budget) caps prefix snapshot GDP/conv state and token metadata. Explicit MB
+  values or `0` override, capped to the working-set safe limit with a warning
 - Request validation (`400`), oversized bodies (`413`, `--max-body-mb`), queue
   limits (`429`, `--max-queue`), timeouts (`--request-timeout`)
 - Defaults for omitted fields: `--default-reasoning-effort`,

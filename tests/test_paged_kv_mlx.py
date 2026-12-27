@@ -350,6 +350,101 @@ class PagedKVTest(unittest.TestCase):
         self.assertEqual(pool.used_pages, 1)
         t2.release()
 
+    def test_prefix_cache_metadata_accounted_and_evicted(self):
+        pool = self._pool(4)
+        # Metadata budget 1 MiB; each entry retains ~400 KiB GDP state plus
+        # tokens/last_hidden, so a third entry must evict the LRU one.
+        cache = PagedPrefixCache(
+            pool, budget_mb=64, min_tokens=1, metadata_budget_mb=1)
+        table = PageTable(pool, 4096)
+        table.prepare_write(0, 2 * PAGE_SIZE)
+        self.assertEqual(len(table.page_ids), 2)
+        lh = mx.zeros((1, 4), dtype=mx.bfloat16)
+        meta_each = []
+        for i in range(3):
+            state = mx.zeros((100_000,), dtype=mx.float32)  # 400 KB
+            snap = {
+                "length": 2 * PAGE_SIZE,
+                "page_ids": list(table.page_ids),
+                "gdp": {0: {"state": state, "conv_state": lh}},
+                "last_hidden": lh,
+                "has_indexer": True,
+                "has_mtp": False,
+            }
+            toks = [i + 1] + [0] * (2 * PAGE_SIZE - 1)
+            entry = cache.insert_paged(toks, snap)
+            self.assertIsNotNone(entry)
+            meta_each.append(entry.meta_bytes)
+        st = cache.stats()
+        self.assertEqual(st["entries"], 2)
+        self.assertEqual(st["evictions"], 1)
+        self.assertEqual(st["stored"], 3)
+        self.assertGreater(st["metadata_used_mb"], 0.7)
+        self.assertLessEqual(st["metadata_used_mb"],
+                             st["metadata_budget_mb"] + 0.01)
+        self.assertGreater(st["page_used_mb"], 0)
+        self.assertAlmostEqual(
+            st["used_mb"], st["page_used_mb"] + st["metadata_used_mb"],
+            delta=0.05)
+        self.assertAlmostEqual(
+            st["budget_mb"],
+            st["page_budget_mb"] + st["metadata_budget_mb"], delta=0.2)
+        self.assertEqual(meta_each[0], meta_each[1])
+        self.assertEqual(pool.used_pages, 2)
+        table.release()
+        self.assertEqual(pool.used_pages, 2)  # still held by cache entries
+
+    def test_prefix_cache_metadata_too_large_is_skipped(self):
+        pool = self._pool(2)
+        cache = PagedPrefixCache(
+            pool, budget_mb=64, min_tokens=1, metadata_budget_mb=1)
+        table = PageTable(pool, 4096)
+        table.prepare_write(0, 1)
+        huge = mx.zeros((1_000_000,), dtype=mx.float32)  # 4 MB
+        snap = {
+            "length": 1,
+            "page_ids": list(table.page_ids),
+            "gdp": {0: {"state": huge}},
+            "last_hidden": mx.zeros((1, 4), dtype=mx.bfloat16),
+            "has_indexer": True,
+            "has_mtp": False,
+        }
+        self.assertIsNone(cache.insert_paged([7], snap))
+        self.assertEqual(cache.stats()["entries"], 0)
+        self.assertEqual(cache.stats()["skipped"], 1)
+        self.assertEqual(pool.used_pages, 1)
+        table.release()
+        self.assertEqual(pool.used_pages, 0)
+
+    def test_prefix_cache_replaces_nonfirst_entry_without_numpy_eq(self):
+        pool = self._pool(4)
+        cache = PagedPrefixCache(
+            pool, budget_mb=64, min_tokens=1, metadata_budget_mb=64)
+        table = PageTable(pool, 4096)
+        table.prepare_write(0, 2 * PAGE_SIZE)
+        lh = mx.zeros((1, 4), dtype=mx.bfloat16)
+        def snap():
+            return {
+                "length": 2 * PAGE_SIZE,
+                "page_ids": list(table.page_ids),
+                "gdp": {0: {"state": mx.zeros((4,), dtype=mx.float32)}},
+                "last_hidden": lh,
+                "has_indexer": True,
+                "has_mtp": False,
+            }
+        toks_a = [1] * (2 * PAGE_SIZE)
+        toks_b = [2] * (2 * PAGE_SIZE)
+        cache.insert_paged(toks_a, snap())
+        cache.insert_paged(toks_b, snap())
+        self.assertEqual(cache.stats()["entries"], 2)
+        # Re-inserting B must remove the existing second entry (non-first).
+        cache.insert_paged(toks_b, snap())
+        st = cache.stats()
+        self.assertEqual(st["entries"], 2)
+        self.assertEqual(st["stored"], 3)
+        table.release()
+        self.assertEqual(pool.used_pages, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

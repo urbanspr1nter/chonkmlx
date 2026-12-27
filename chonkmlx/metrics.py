@@ -63,6 +63,12 @@ class ServerMetrics:
         self._metric(lines, "chonkmlx_prefix_cache_mtp_entries", pc.get("mtp_entries", 0))
         self._metric(lines, "chonkmlx_prefix_cache_used_mb", pc.get("used_mb", 0.0))
         self._metric(lines, "chonkmlx_prefix_cache_budget_mb", pc.get("budget_mb", 0.0))
+        self._metric(lines, "chonkmlx_prefix_cache_page_used_mb",
+                     pc.get("page_used_mb", 0.0))
+        self._metric(lines, "chonkmlx_prefix_cache_metadata_used_mb",
+                     pc.get("metadata_used_mb", 0.0))
+        self._metric(lines, "chonkmlx_prefix_cache_metadata_budget_mb",
+                     pc.get("metadata_budget_mb", 0.0))
         self._metric(lines, "chonkmlx_prefix_cache_hits_total", pc.get("hits", 0))
         self._metric(lines, "chonkmlx_prefix_cache_misses_total", pc.get("misses", 0))
         self._metric(lines, "chonkmlx_prefix_cache_evictions_total", pc.get("evictions", 0))
@@ -99,6 +105,10 @@ class ServerMetrics:
             ("active_mb", "chonkmlx_memory_active_now_mb"),
             ("peak_mb", "chonkmlx_memory_peak_mb"),
             ("cache_mb", "chonkmlx_memory_cache_mb"),
+            ("gc_limit_mb", "chonkmlx_memory_gc_limit_mb"),
+            ("safe_active_mb", "chonkmlx_memory_safe_active_mb"),
+            ("working_set_mb", "chonkmlx_memory_working_set_mb"),
+            ("prefix_metadata_mb", "chonkmlx_memory_prefix_metadata_mb"),
         ):
             if key in mem:
                 self._metric(lines, name, mem[key])

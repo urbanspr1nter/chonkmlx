@@ -178,6 +178,7 @@ class SchedulerClient:
                 headroom_mb=self.memory_headroom_mb)
             self.resolved_budget = budget
             self.prefix_cache_mb = int(budget["prefix_cache_mb"])
+            self.prefix_metadata_mb = int(budget.get("prefix_metadata_mb", 0) or 0)
             self.max_kv_mb = int(budget["max_kv_mb"])
             self.memory_report = dict(budget)
             if eng.tp_size <= 1 or eng.tp_rank == 0:
@@ -188,6 +189,7 @@ class SchedulerClient:
             sch = ContinuousBatchScheduler(
                 eng, max_batch=self.max_batch,
                 prefix_cache_mb=self.prefix_cache_mb,
+                prefix_metadata_mb=self.prefix_metadata_mb,
                 prefix_cache_min_tokens=self.prefix_cache_min_tokens,
                 prefill_step_tokens=self.prefill_step_tokens,
                 max_kv_mb=self.max_kv_mb,

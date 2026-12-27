@@ -72,9 +72,16 @@ class PrefixCacheSchedulerTest(unittest.TestCase):
         self._run(sch, self.B, mt=2)
         st = sch.prefix_cache.stats()
         pool = st["pool"]
-        # Shared full pages must not inflate cache used bytes above the pool.
-        self.assertLessEqual(st["used_mb"], pool["used_mb"] + 0.1)
-        self.assertEqual(st["budget_mb"], pool["budget_mb"])
+        # Shared full pages are billed once and metadata is separately tracked.
+        self.assertLessEqual(st["page_used_mb"], pool["used_mb"] + 0.1)
+        self.assertEqual(st["page_budget_mb"], pool["budget_mb"])
+        self.assertGreater(st["metadata_used_mb"], 0.0)
+        self.assertAlmostEqual(
+            st["used_mb"],
+            st["page_used_mb"] + st["metadata_used_mb"], delta=0.1)
+        self.assertAlmostEqual(
+            st["budget_mb"],
+            st["page_budget_mb"] + st["metadata_budget_mb"], delta=0.2)
         self.assertGreaterEqual(st["entries"], 2)
 
     def test_prefix_hit_suffix_prefill_is_not_approximated(self):

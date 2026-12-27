@@ -85,6 +85,48 @@ class MemoryBudgetTest(unittest.TestCase):
         self.assertEqual(p3["kv_source"], "explicit")
         self.assertEqual(p3["prefix_source"], "auto")
 
+    def test_working_set_cap_and_metadata_reserve(self):
+        total = 96 * GB
+        base = int(32.2 * GB)
+        vision = int(3.1 * GB)
+        headroom = int(19.2 * GB)
+        one = estimate_session_bytes(_fake_engine(24, True), 1048576)
+        ws = int(77.76 * GB)
+        p = compute_budget_plan(
+            total, base, vision, headroom, one, None, None,
+            working_set_bytes=ws, metadata_frac=0.15)
+        self.assertGreater(p["prefix_metadata_mb"], 0)
+        self.assertEqual(
+            p["planned_budget_mb"],
+            p["max_kv_mb"] + p["prefix_cache_mb"] + p["prefix_metadata_mb"])
+        self.assertLessEqual(p["planned_budget_mb"], p["available_mb"])
+        gc_limit = int(0.95 * ws)
+        safe_active = int(0.85 * gc_limit)
+        # base + vision reserves + planned pool + metadata stay under safe cap.
+        planned_bytes = (p["base_model_mb"] + p["vision_reserve_mb"] +
+                         p["planned_budget_mb"]) * (1024 * 1024)
+        self.assertLessEqual(planned_bytes, safe_active + 2 * 1024 * 1024)
+        self.assertAlmostEqual(
+            p["prefix_metadata_mb"] / p["pool_budget_mb"], 0.15, delta=0.01)
+        self.assertEqual(
+            p["pool_budget_mb"], p["max_kv_mb"] + p["prefix_cache_mb"])
+
+        # Explicit oversize request is capped under the working-set limit.
+        q = compute_budget_plan(
+            total, base, vision, headroom, one, 24000, 18000,
+            working_set_bytes=ws, metadata_frac=0.15)
+        self.assertLess(q["pool_budget_mb"], 24000 + 18000)
+        self.assertGreaterEqual(q["max_kv_mb"], q["one_session_mb"])
+        self.assertLessEqual(q["planned_budget_mb"], q["available_mb"])
+        self.assertTrue(any("capped" in w for w in q["warnings"]))
+        # Small explicit request is preserved and still reserves metadata.
+        r = compute_budget_plan(
+            total, base, vision, headroom, one, 4096, 2048,
+            working_set_bytes=ws, metadata_frac=0.15)
+        self.assertEqual((r["max_kv_mb"], r["prefix_cache_mb"]), (4096, 2048))
+        self.assertGreater(r["prefix_metadata_mb"], 0)
+        self.assertLessEqual(r["planned_budget_mb"], r["available_mb"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,16 @@ from pathlib import Path
 MB = 1024 * 1024
 GB = 1024 * MB
 
+# Reserve metadata bytes as a fraction of the KV+prefix pool budget.  Prefix
+# snapshots retain GDP/conv state arrays and token arrays outside the paged
+# pool; this fraction caps that overhead and is included in memory planning.
+DEFAULT_PREFIX_METADATA_FRAC = 0.15
+# MLX's MetalAllocator sets gc_limit = 0.95 * recommendedMaxWorkingSetSize.
+MLX_GC_LIMIT_FRAC = 0.95
+# Keep planned active allocations below this fraction of the allocator GC
+# limit so temporary buffers do not trip constant buffer-cache flushing.
+MLX_WORKING_SET_SAFE_FRAC = 0.85
+
 
 def total_ram_bytes() -> int:
     try:
@@ -46,6 +56,19 @@ def mlx_memory_report() -> dict:
         }
     except Exception:
         return {"active_bytes": 0, "peak_bytes": 0, "cache_bytes": 0}
+
+
+def mlx_working_set_bytes() -> int:
+    """Return the Metal device's recommended working-set size, or 0 if unknown."""
+    try:
+        import mlx.core as mx
+        fn = getattr(mx, "device_info", None)
+        info = fn() if fn is not None else mx.metal.device_info()
+        if hasattr(info, "get"):
+            return max(0, int(info.get("max_recommended_working_set_size", 0) or 0))
+    except Exception:
+        pass
+    return 0
 
 
 def vision_reserve_bytes(weights_dir) -> int:
@@ -88,51 +111,105 @@ def estimate_session_bytes(engine, max_seq_len: int, include_mtp: bool = True) -
 def compute_budget_plan(total_ram_bytes: int, base_model_bytes: int,
                         vision_bytes: int, headroom_bytes: int,
                         one_session_bytes: int, requested_kv_mb,
-                        requested_prefix_mb, headroom_frac: float = 0.20) -> dict:
+                        requested_prefix_mb, headroom_frac: float = 0.20,
+                        working_set_bytes=None, metadata_frac: float = 0.0,
+                        working_set_safe_frac: float = MLX_WORKING_SET_SAFE_FRAC) -> dict:
     """Pure budget planning (unit-testable without MLX).
 
     requested_*_mb: None = auto, 0 = disabled, positive int = explicit MB.
+
+    When working_set_bytes is supplied, available memory is additionally capped
+    so base model + vision + pool + prefix metadata stays below
+    working_set_safe_frac * gc_limit, where MLX's gc_limit is
+    0.95 * recommendedMaxWorkingSetSize.  If metadata_frac > 0, that fraction
+    of the KV+prefix pool budget is reserved as a separate metadata cap.
     """
     total_mb = total_ram_bytes // MB
     base_mb = base_model_bytes // MB
     vision_mb = vision_bytes // MB
     headroom_mb = headroom_bytes // MB
-    available_bytes = max(0, int(total_ram_bytes) - int(base_model_bytes)
-                          - int(vision_bytes) - int(headroom_bytes))
+    raw_available_bytes = max(0, int(total_ram_bytes) - int(base_model_bytes)
+                              - int(vision_bytes) - int(headroom_bytes))
+    working_set_mb = 0
+    gc_limit_mb = 0
+    safe_active_mb = 0
+    available_bytes = raw_available_bytes
+    if working_set_bytes is not None and int(working_set_bytes) > 0:
+        gc_limit_bytes = int(MLX_GC_LIMIT_FRAC * int(working_set_bytes))
+        safe_active_bytes = int(float(working_set_safe_frac) * gc_limit_bytes)
+        working_set_mb = int(working_set_bytes) // MB
+        gc_limit_mb = gc_limit_bytes // MB
+        safe_active_mb = safe_active_bytes // MB
+        ws_available = max(0, safe_active_bytes - int(base_model_bytes)
+                           - int(vision_bytes))
+        available_bytes = min(available_bytes, ws_available)
     available_mb = available_bytes // MB
     one_session_mb = (int(one_session_bytes) + MB - 1) // MB
-
-    warnings = []
     auto_kv = requested_kv_mb is None
     auto_prefix = requested_prefix_mb is None
+    meta_frac = (max(0.0, float(metadata_frac))
+                 if requested_prefix_mb != 0 else 0.0)
+    if meta_frac > 0.0:
+        pool_avail_mb = int(available_mb / (1.0 + meta_frac))
+    else:
+        pool_avail_mb = available_mb
+
+    warnings = []
     if auto_kv and auto_prefix:
-        kv_mb = int(available_mb * 0.75)
-        prefix_mb = max(0, available_mb - kv_mb)
+        kv_mb = int(pool_avail_mb * 0.75)
+        prefix_mb = max(0, pool_avail_mb - kv_mb)
         if kv_mb < one_session_mb:
-            if available_mb >= one_session_mb:
+            if pool_avail_mb >= one_session_mb:
                 kv_mb = one_session_mb
-                prefix_mb = max(0, available_mb - kv_mb)
+                prefix_mb = max(0, pool_avail_mb - kv_mb)
                 warnings.append(
                     "KV auto share raised to fit one max-context session")
             else:
-                kv_mb = available_mb
+                kv_mb = pool_avail_mb
                 prefix_mb = 0
                 warnings.append(
                     "available memory is below one max-context session estimate")
     elif auto_kv and not auto_prefix:
         prefix_mb = int(requested_prefix_mb)
-        kv_mb = max(0, available_mb - prefix_mb)
+        kv_mb = max(0, pool_avail_mb - prefix_mb)
         if kv_mb < one_session_mb:
             warnings.append(
                 "auto KV budget is below one max-context session estimate")
     elif (not auto_kv) and auto_prefix:
         kv_mb = int(requested_kv_mb)
-        prefix_mb = max(0, available_mb - kv_mb)
+        prefix_mb = max(0, pool_avail_mb - kv_mb)
     else:
         kv_mb = int(requested_kv_mb)
         prefix_mb = int(requested_prefix_mb)
 
-    planned_mb = kv_mb + prefix_mb
+    cap_active = working_set_bytes is not None and int(working_set_bytes) > 0
+    if cap_active and not (auto_kv and auto_prefix) and (
+            int(kv_mb) + int(prefix_mb) > pool_avail_mb):
+        req_total = int(kv_mb) + int(prefix_mb)
+        if req_total > 0:
+            kv_new = (int(kv_mb) * pool_avail_mb) // req_total
+            prefix_new = pool_avail_mb - kv_new
+        else:
+            kv_new, prefix_new = pool_avail_mb, 0
+        if kv_new < one_session_mb and pool_avail_mb >= one_session_mb:
+            kv_new = one_session_mb
+            prefix_new = pool_avail_mb - kv_new
+            warnings.append(
+                "KV budget floored to fit one max-context session under working-set cap")
+        elif kv_new < one_session_mb:
+            kv_new, prefix_new = pool_avail_mb, 0
+            warnings.append(
+                "working-set cap is below one max-context session estimate")
+        warnings.append(
+            f"KV+prefix budget capped to working-set safe limit "
+            f"(pool {pool_avail_mb} MB before metadata reserve)")
+        kv_mb, prefix_mb = kv_new, prefix_new
+
+    kv_mb = max(0, int(kv_mb))
+    prefix_mb = max(0, int(prefix_mb))
+    metadata_mb = (int((kv_mb + prefix_mb) * meta_frac)
+                   if (meta_frac > 0.0 and prefix_mb > 0) else 0)
+    planned_mb = kv_mb + prefix_mb + metadata_mb
     over_mb = max(0, planned_mb - available_mb)
     if over_mb > 0:
         warnings.append(
@@ -145,16 +222,22 @@ def compute_budget_plan(total_ram_bytes: int, base_model_bytes: int,
         "headroom_mb": headroom_mb,
         "headroom_frac": headroom_frac,
         "available_mb": available_mb,
+        "raw_available_mb": raw_available_bytes // MB,
+        "working_set_mb": working_set_mb,
+        "gc_limit_mb": gc_limit_mb,
+        "safe_active_mb": safe_active_mb,
         "one_session_mb": one_session_mb,
-        "max_kv_mb": int(kv_mb),
-        "prefix_cache_mb": int(prefix_mb),
+        "max_kv_mb": kv_mb,
+        "prefix_cache_mb": prefix_mb,
+        "prefix_metadata_mb": metadata_mb,
+        "metadata_frac": meta_frac,
+        "pool_budget_mb": kv_mb + prefix_mb,
         "kv_source": "auto" if auto_kv else "explicit",
         "prefix_source": "auto" if auto_prefix else "explicit",
         "planned_budget_mb": planned_mb,
         "over_budget_mb": over_mb,
         "warnings": warnings,
     }
-
 
 def resolve_budgets(engine, max_model_len: int, requested_prefix_mb=None,
                     requested_kv_mb=None, headroom_mb=None,
@@ -178,9 +261,12 @@ def resolve_budgets(engine, max_model_len: int, requested_prefix_mb=None,
     one_session = estimate_session_bytes(
         engine, int(max_model_len),
         include_mtp=getattr(engine, "mtp", None) is not None)
+    working_set = mlx_working_set_bytes()
     plan = compute_budget_plan(
         total, base, vision, headroom, one_session,
-        requested_kv_mb, requested_prefix_mb, headroom_frac=headroom_frac)
+        requested_kv_mb, requested_prefix_mb, headroom_frac=headroom_frac,
+        working_set_bytes=working_set if working_set > 0 else None,
+        metadata_frac=DEFAULT_PREFIX_METADATA_FRAC)
     plan.update({
         "active_mb": active // MB,
         "peak_mb": peak // MB,
@@ -194,8 +280,9 @@ def resolve_budgets(engine, max_model_len: int, requested_prefix_mb=None,
     if plan["tp_size"] > 1:
         import mlx.core as mx
         rank = plan["tp_rank"]
-        vals = ([plan["max_kv_mb"], plan["prefix_cache_mb"]]
-                if rank == 0 else [0, 0])
+        vals = ([plan["max_kv_mb"], plan["prefix_cache_mb"],
+                 plan["prefix_metadata_mb"]]
+                if rank == 0 else [0, 0, 0])
         arr = mx.array(vals, dtype=mx.int32)
         gathered = mx.distributed.all_gather(arr, group=engine.tp_group)
         mx.eval(gathered)
@@ -203,12 +290,15 @@ def resolve_budgets(engine, max_model_len: int, requested_prefix_mb=None,
         # First tp-size entries belong to rank 0 (rank-major order).
         kv = int(flat[0])
         prefix = int(flat[1])
+        meta = int(flat[2])
         plan["max_kv_mb"] = kv
         plan["prefix_cache_mb"] = prefix
+        plan["prefix_metadata_mb"] = meta
         plan["tp_broadcast"] = True
         # Recompute over-budget/warnings against local availability using the
         # broadcast values so both ranks report consistent budgets.
-        planned = kv + prefix
+        plan["pool_budget_mb"] = kv + prefix
+        planned = kv + prefix + meta
         plan["planned_budget_mb"] = planned
         plan["over_budget_mb"] = max(0, planned - plan["available_mb"])
     else:
@@ -224,6 +314,10 @@ def format_budget_line(plan: dict) -> str:
         f"headroom={plan['headroom_mb']/1024:.1f}GB available={plan['available_mb']/1024:.1f}GB "
         f"one_session={plan['one_session_mb']/1024:.1f}GB -> "
         f"max_kv_mb={plan['max_kv_mb']} ({plan['kv_source']}) "
-        f"prefix_cache_mb={plan['prefix_cache_mb']} ({plan['prefix_source']})"
+        f"prefix_cache_mb={plan['prefix_cache_mb']} ({plan['prefix_source']}) "
+        f"prefix_metadata_mb={plan.get('prefix_metadata_mb', 0)}"
+        + (f" gc_limit={plan['gc_limit_mb']/1024:.1f}GB"
+           f" safe_active={plan['safe_active_mb']/1024:.1f}GB"
+           if plan.get("gc_limit_mb") else "")
         + (f" warnings={plan['warnings']}" if plan["warnings"] else "")
     )

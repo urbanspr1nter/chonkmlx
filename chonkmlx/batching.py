@@ -32,6 +32,7 @@ import mlx.core as mx
 import numpy as np
 
 from .engine import Engine, GenerationOutput, _extract_thinking
+from .memory import DEFAULT_PREFIX_METADATA_FRAC
 from .model import BatchSession, Session
 from .prefix_cache import PrefixCache
 from .paged_kv import PagedPrefixCache
@@ -130,7 +131,8 @@ class ContinuousBatchScheduler:
                  request_timeout_s: float = 0.0,
                  vision_step_layers: int = 1,
                  mtp_rounds_per_step: int = 1,
-                 cold_prefill_step_tokens: int | None = None):
+                 cold_prefill_step_tokens: int | None = None,
+                 prefix_metadata_mb: int | None = None):
         self.engine = engine
         self.max_batch = max(1, int(max_batch))
         self.prefill_batch_tokens = max(1, int(prefill_batch_tokens))
@@ -153,11 +155,20 @@ class ContinuousBatchScheduler:
             if int(prefix_cache_mb) > 0:
                 pool_mb = max(1, int(round(
                     pool.max_pages * pool.bytes_per_page / (1024 * 1024))))
+                if prefix_metadata_mb is None:
+                    prefix_metadata_mb = max(
+                        64, int(round(int(prefix_cache_mb) *
+                                      DEFAULT_PREFIX_METADATA_FRAC)))
+                prefix_metadata_mb = max(0, int(prefix_metadata_mb))
             else:
                 pool_mb = 0
+                prefix_metadata_mb = 0
+            self.prefix_metadata_mb = int(prefix_metadata_mb or 0)
             self.prefix_cache = PagedPrefixCache(
-                pool, pool_mb, prefix_cache_min_tokens)
+                pool, pool_mb, prefix_cache_min_tokens,
+                metadata_budget_mb=self.prefix_metadata_mb)
         else:
+            self.prefix_metadata_mb = 0
             self.prefix_cache = PrefixCache(prefix_cache_mb, prefix_cache_min_tokens)
         self.pending: deque[ScheduledRequest] = deque()
         self.active: list[ScheduledRequest] = []

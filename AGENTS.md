@@ -5,6 +5,36 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 `BATCHED_DECODE.md`, `RDMA.md`, `MCDMA_RESEARCH.md`); git history has older logs.
 
 
+### Prefix-cache metadata / working-set budget fix (Dec 26 2026 ~18:35 PST)
+
+- Diagnosed from the degraded state: `PagedPrefixCache` charged only unique KV
+  pages. Every cached entry also retained 32 GDP layers' `state` + `conv_state`
+  arrays (13.55 MiB/entry at TP2), `last_hidden`, and token ndarray outside the
+  pool; 641 entries held 8.48 GiB/rank unaccounted. Degraded server active
+  memory was ~80.2 GiB vs MLX allocator `gc_limit = 0.95 * 77.76 = 73.87 GiB`,
+  with buffer cache collapsed to 43 MiB and frequent BufferCache clears.
+- Fixed in public repo: `PagedPrefixCache` tracks a separate page budget and
+  `metadata_budget` (`metadata_used_mb`, `page_used_mb`, `used_mb`), charges
+  snapshot metadata on insert and LRU-evicts on either budget; fixed non-first
+  entry removal hitting dataclass numpy-array equality (`eq=False` + identity
+  removal); planner now reads MLX `max_recommended_working_set_size` and caps
+  planned base + vision + pool + metadata below 85% of the allocator GC limit,
+  reserving 15% of the effective pool budget as `prefix_metadata_mb`; server
+  passes it through, Engine direct uses `pool_budget_mb`, health/metrics expose
+  the new fields; docs/env example updated.
+- Validation: controlled TP2 reproduction showed metadata leak accounting
+  (64 entries -> 0.875 GiB active delta vs 22.5 MiB charged page), cache cliff
+  at >=74 GiB, but did NOT reproduce the server's throughput collapse at 82 GiB
+  in short runs (decode/prefill remained healthy), so TP2 fence/JACCL issue
+  below is still open. Tests passed: pure 17, paged 16, prefix 6, hardening 9,
+  MTP 12, SSE 3.
+- Deployed to both Macs and restarted TP2 server. Startup budget line:
+  `available=27.5GB ... max_kv_mb=13968 prefix_cache_mb=10477
+  prefix_metadata_mb=3666 gc_limit=73.9GB safe_active=62.8GB` (explicit env
+  request 24000+18000 capped to safe pool 24435 MB / 1086 pages). Health after
+  startup: active ~50.8 GiB, cache ~5.4 GiB; cached chat follow-up reports
+  `page_used_mb=22.5`, `metadata_used_mb=13.55`, `used_mb=36.05`.
+
 ## Current triage — TP2 fence degradation RECURRED on fixed lib (Dec 26 2026 ~17:45 PST)
 
 ### Immediate state (preserve for debugging)
