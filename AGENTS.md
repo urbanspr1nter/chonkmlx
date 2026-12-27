@@ -5,34 +5,86 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 `BATCHED_DECODE.md`, `RDMA.md`, `MCDMA_RESEARCH.md`); git history has older logs.
 
 
-## Current state / recent fixes
+## Current triage — TP2 fence degradation RECURRED on fixed lib (Dec 26 2026 ~17:45 PST)
 
-- **TP2 fence livelock fixed (Dec 26 2026):** `scripts/mlx_0.33_fence_fast_synch.patch`
-  previously deferred `Fence::wait(GPU)` into the current command encoder
-  (`PendingFenceWait` / wait-fusion). A GPU spin wait could then start before earlier
-  encoders finished, causing rare TP2/JACCL livelocks: long-prompt prefill froze
-  (`position` static, `Scheduler::wait_for_capacity`), and a later decode collapsed to
-  ~0.4 tok/s (rank 0 CPU stream in JACCL `all_reduce`; rank 1 in `Fence::wait`;
-  Metal command-queue submit blocked). Restored upstream MLX's isolated spin-wait
-  encoder (`Fence::wait` ends/restarts encoder + `end_encoding(true)` fence ordering,
-  MLX PR #4689); kept fused `coherent_update` and scheduler task batching. Wait-fusion
-  markers/kernels are currently inert. Rebuilt patched libmlx on both Macs, md5
-  `b887ecf56453f48ba74ac6fa0e5f3fd0` (`scripts/check_runtime.py` updated); notebook
-  backups of the old dylib are `/tmp/libmlx.dylib.orig` on each Mac.
-- Validation after fix: TP2 MTP stress 8k tokens (256 prompt) 0 slow rounds,
-  ~227 tok/s; live server 200-token/1000-token chats decode ~154–160 tok/s;
-  `test_paged_kv_mlx` 13/13 with rebuilt lib. Server restarted on fixed lib
-  (`mlx.launch` PID `57620`), health ok, prefix cache empty.
-- **`<unk>` loop fixed earlier:** `dsa_topk_coop_t1` cooperative top-k now has
-  device-scope barriers/fences (uninitialized slot → garbage index → OOB paged K/V →
-  NaN state → `argmax(NaN)=0`); `engine.py` raises on non-finite logits instead of
-  silently emitting token 0. Regression tests in `test_paged_kv_mlx.py`; 800k-call
-  stress and 20k-token MTP replay clean.
-- All MLX/pure test suites passed (paged 13, prefix 6, hardening 9, MTP 12,
-  multimodal 6, SSE 3, pure 20) before the libmlx rebuild; re-run after any further
-  runtime change.
-- Repo state: fix/docs are synchronized in the public `chonkmlx` repository;
-  Mac deployments have matching `chonkmlx/`, scripts, and tests.
+### Immediate state (preserve for debugging)
+- TP2 server is **still RUNNING in degraded state** for observation:
+  `mlx.launch` PID `57620`, rank0 PID `57625` on mac1, rank1 PID `24135` on mac2;
+  started 11:08 PST on patched lib md5 `b887ecf56453f48ba74ac6fa0e5f3fd0`.
+  Uptime ~6.5 h, ~645 solo requests, 528,674 solo tokens.
+- Degradation timeline today: logs 17:27–17:30 decode fell to
+  122/106/126/80/118/60/80/32 tok/s; a request from ~17:30 timed out
+  `status=499 duration_ms=310951 client_disconnect` at 17:36:04. Current request at
+  17:44: prompt **293,646**, `approx:true`, position **101,447** at
+  **elapsed 182.3 s** (~550 tok/s vs ~3,000 tok/s normal). Still advancing slowly,
+  effectively livelocked.
+- Captured evidence on the Macs (do not overwrite):
+  mac1 `/tmp/degraded_health.json`, `/tmp/degraded_log_tail.txt`,
+  `/tmp/sample_degraded_mac1.txt`, `/tmp/sample_now_pref.txt`;
+  mac2 `/tmp/sample_degraded_mac2.txt`.
+- Both rank samples again show the same signature: main eval thread in
+  `Scheduler::wait_for_capacity`; CPU stream thread wedged/spinning in
+  `Fence::wait` CPU lambda + JACCL `all_reduce`/`all_sum`; Metal
+  `IOGPUCommandQueueSubmitCommandBuffers` blocked. Rank1 sample: 123/193 samples in
+  JACCL all_sum, 33/193 in CPU `Fence::wait`.
+- Decision pending: leave server up briefly to inspect live state; kill all ranks
+  before rebuilding/testing Macs, then restart on the next lib. Do NOT run a second
+  heavy MLX process while server is up.
+
+### Why the earlier fix was insufficient
+- Commit `e34a662` claimed to fix the TP2 fence livelock by restoring upstream
+  isolated spin-wait encoder (`Fence::wait` ends/restarts encoder +
+  `end_encoding(true)`, MLX PR #4689) and making wait-fusion pending path inert,
+  while keeping fused `coherent_update` + scheduler task batching. Current
+  recurrence proves this was not sufficient (or another retained patch component /
+  JACCL interaction is the real trigger).
+- Be honest: earlier "fixed" docs are premature; treat TP2 fence livelock as ACTIVE.
+
+### Next experiments / suspects
+1. Rebuild libmlx with **stock `Fence::update`** (revert fused `coherent_update` to
+   input_coherent + barrier + fence_update), keeping isolated wait; test stability.
+2. Revert patched **`scheduler.cpp` task batching** (single task per lock loop) while
+   keeping isolated wait/coherent_update; test stability.
+3. Test **stock MLX 0.33 libmlx** with `MLX_METAL_FAST_SYNCH=0` and `=1` (download
+   wheel/extract stock dylib from PyPI into a temp lib path) to isolate our patch.
+4. Inspect degraded health JSON for prefix-cache/pool/memory state; check JACCL
+   connection/QP errors via server logs (`Connection::check_stalled` would error).
+5. Add a reliable repro/soak that forces long-lived TP2 decode+prefill cycles and
+   detect fence degradation; compare variants with per-round latency tracking.
+
+### Rebuild infrastructure (on mac1)
+- Source: `/tmp/mlx-033` = MLX v0.33.0 with fence.cpp fixed + local build hacks:
+  CMakeLists forces `MLX_METAL_VERSION=400` and kernels/CMakeLists skips
+  metallib build (no `metal` compiler on Mac; reuses existing wheel `mlx.metallib`);
+  `/tmp/mlx-033/mlx_scan_headers.py` replaces `xcrun metal` header preprocessing in
+  `make_compiled_preamble.sh` (build-only hack; do not commit to patch).
+- Build dir `/tmp/mlx-build-shared` configured
+  `-DBUILD_SHARED_LIBS=ON -DMLX_BUILD_TESTS=OFF -DMLX_BUILD_EXAMPLES=OFF
+   -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF -DMLX_BUILD_GGUF=OFF
+   -DMLX_BUILD_SAFETENSORS=ON`; `ninja mlx`; output
+  `/tmp/mlx-build-shared/libmlx.dylib` (links existing package libjaccl.dylib).
+- Tools: `/tmp/mlxtools/venv/bin/{cmake,ninja}`.
+- Deploy: copy `libmlx.dylib` to `~/.chonkmlx/venv/lib/python3.12/site-packages/mlx/lib/`
+  on both Macs (copy to the same venv path on Mac2); rerun `scripts/check_runtime.py`.
+- Backups on each Mac: `/tmp/libmlx.dylib.orig` (pre-e34a662 patched lib with
+  PendingFenceWait), `/tmp/libmlx.dylib.fixed_wait_only` (current e34a662 lib).
+  Existing `mlx.metallib` and `libjaccl.dylib` are unchanged stock 0.33.
+- General patch file in repo: `scripts/mlx_0.33_fence_fast_synch.patch` (e34a662);
+  source test copy `/tmp/mlx-033-clean` stock clone for validating patches.
+- Stress: `/tmp/mtp_tp2_stress.py N P MAXLEN` (TP2 MTP decode with slow-round logs);
+  new lib short stress `/tmp/stress_mtp_fixed2.log` (8000 tokens, 256 prompt, 227.6 tok/s,
+  0 slow). `/tmp/hostfile_jaccl_nofast.json` sets `MLX_METAL_FAST_SYNCH=0`;
+  `/tmp/stress_mtp_nofast.log` showed fast-synch-off much slower (~50 ms rounds).
+- Incident harness transcript (scratch directory outside repo) confirmed two
+  incidents: turn6 step64 300 s idle timeout, turn7 step40 ~217 reasoning chunks
+  over 611 s (~0.4 tok/s); not prompt-specific.
+
+### Earlier resolved fixes (do not regress)
+- **`<unk>` loop:** `dsa_topk_coop_t1` device-scope barriers/fences; non-finite
+  logits guards in engine; regression tests paged 13/13 etc; 800k topk stress and
+  20k MTP replay clean.
+- Repo state: public `chonkmlx` at commit `e34a662`; Mac `chonkmlx/`, scripts, tests
+  synced; `scripts/check_runtime.py` expects md5 `b887...` (will change per rebuild).
 
 ## 1. Goal, constraints, decisions
 
