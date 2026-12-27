@@ -172,6 +172,29 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   `--default-max-tokens` (`0`/unset = no completion cap, remaining context),
   `--default-min-p`; JSON access logs via `--log-json`
 
+### Debugging and diagnostics
+
+Start the server with debug telemetry enabled:
+
+```bash
+chonkmlx serve -m /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --debug --debug-stall-s 30 \
+  --host 0.0.0.0 --port 8000
+# equivalent via environment: CHONKMLX_DEBUG=1 CHONKMLX_DEBUG_STALL_S=30 ...
+```
+
+With `--debug`, startup prints the rank debug log path
+(`~/.chonkmlx/logs/chonkmlx-r<rank>-<timestamp>.log`), and the server exposes
+the live diagnostics UI at `http://<host>:8000/ui` (alias `/dashboard`).
+The page shows memory/GC/pool/prefix gauges, active prefill/vision/MTP
+progress, phase and step timing percentiles, recent timing events with filters,
+and buttons to copy/download `/diagnostics.json` or take a `/debug/snapshot`.
+The timing ring, `/diagnostics.json`, and the recent-events view also work
+without `--debug`; persistent DEBUG file logging, automatic stall capture, and
+`/debug/snapshot` are enabled by `--debug`
+(`--debug-log-dir`, `--debug-stall-s`; stall capture is non-destructive and
+does not restart the server).
+
 Server/service configuration is documented in
 [`scripts/server.env.example`](scripts/server.env.example); `scripts/run_server.sh`
 launches single-node or TP2, `scripts/install_launchd.sh` manages a per-user
