@@ -28,7 +28,8 @@ from .debug import (TimingRing, capture_diagnostics, configure_logging,
                     default_debug_log_dir, resolve_debug_config,
                     start_debug_watcher)
 from .engine import Engine
-from .memory import format_budget_line, mlx_memory_report, resolve_budgets
+from .memory import (DEFAULT_MLX_CACHE_LIMIT_MB, format_budget_line,
+                      mlx_memory_report, resolve_budgets)
 from .metrics import ServerMetrics
 from .sampling import SamplingParams
 from .server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
@@ -140,7 +141,9 @@ class SchedulerClient:
         self.use_mtp = bool(use_mtp)
         self.mtp_depth = int(mtp_depth)
         self.memory_headroom_mb = memory_headroom_mb
-        self.mlx_cache_limit_mb = mlx_cache_limit_mb
+        self.mlx_cache_limit_mb = (
+            DEFAULT_MLX_CACHE_LIMIT_MB if mlx_cache_limit_mb is None
+            else max(0, int(mlx_cache_limit_mb)))
         self.log_json = bool(log_json)
         self.preserve_reasoning = bool(preserve_reasoning)
         self.debug_enabled = bool(debug)
@@ -169,6 +172,20 @@ class SchedulerClient:
 
     def _worker(self):
         try:
+            # Cap the MLX buffer cache BEFORE loading weights so warmup and
+            # long-running servers cannot accumulate tens of GiB of recycled
+            # Metal buffers above the active working set.
+            try:
+                set_limit = getattr(mx, "set_cache_limit", None)
+                if set_limit is None:
+                    set_limit = mx.metal.set_cache_limit
+                clear_cache = getattr(mx, "clear_cache", None)
+                if clear_cache is None:
+                    clear_cache = mx.metal.clear_cache
+                set_limit(int(self.mlx_cache_limit_mb) * 1024 * 1024)
+                clear_cache()
+            except Exception:
+                pass
             eng = Engine(self.weights_dir, self.tokenizer_path,
                          max_model_len=self.max_model_len, verbose=self.verbose,
                          use_mtp=(True if self.use_mtp else None),
@@ -179,12 +196,6 @@ class SchedulerClient:
             # serve() was called with max_model_len=None) before exposing the
             # client to HTTP handlers.
             self.max_model_len = int(eng.max_model_len)
-            if self.mlx_cache_limit_mb is not None:
-                try:
-                    mx.metal.set_cache_limit(max(0, int(self.mlx_cache_limit_mb)) * 1024 * 1024)
-                    mx.metal.clear_cache()
-                except Exception:
-                    pass
             budget = resolve_budgets(
                 eng, eng.max_model_len,
                 requested_prefix_mb=self.prefix_cache_mb,
@@ -194,6 +205,7 @@ class SchedulerClient:
             self.prefix_cache_mb = int(budget["prefix_cache_mb"])
             self.prefix_metadata_mb = int(budget.get("prefix_metadata_mb", 0) or 0)
             self.max_kv_mb = int(budget["max_kv_mb"])
+            budget["mlx_cache_limit_mb"] = int(self.mlx_cache_limit_mb)
             self.memory_report = dict(budget)
             if eng.tp_size <= 1 or eng.tp_rank == 0:
                 print(format_budget_line(budget), flush=True)
@@ -292,9 +304,13 @@ class SchedulerClient:
             arr = mx.array(words)
             ga = mx.distributed.all_gather(arr, group=eng.tp_group)
             mx.eval(ga)
-            vals = ga.tolist()
             if rank != 0:
-                raw = np.array(vals[:nwords], dtype=np.uint32).tobytes()
+                # Convert the gathered uint32 buffer directly to NumPy bytes.
+                # Using ga.tolist() here materialized millions of Python ints
+                # for image-heavy payloads (multi-GiB transient spikes and
+                # retained CPU heaps).
+                flat = np.asarray(ga, dtype=np.uint32).reshape(-1)
+                raw = flat[:nwords].tobytes()
                 data = raw[:plen]
         return data, stop_flag
 

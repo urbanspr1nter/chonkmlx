@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from chonkmlx.config import resolve_max_model_len
+from chonkmlx.memory import DEFAULT_MLX_CACHE_LIMIT_MB
 from chonkmlx.server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
                                    DEFAULT_MTP_ROUNDS_PER_STEP,
                                    access_log_fields, clamp_max_tokens)
@@ -69,6 +70,16 @@ class ServerUtilsTest(unittest.TestCase):
         with open(env_path, encoding="utf-8") as fh:
             env_example = fh.read()
         self.assertIn(f"CHONKMLX_MAX_BODY_MB={DEFAULT_MAX_BODY_MB}", env_example)
+
+    def test_default_mlx_cache_limit(self):
+        self.assertEqual(DEFAULT_MLX_CACHE_LIMIT_MB, 2048)
+        root = os.path.join(os.path.dirname(__file__), "..")
+        env_path = os.path.join(root, "scripts", "server.env.example")
+        with open(env_path, encoding="utf-8") as fh:
+            env_example = fh.read()
+        self.assertIn(
+            f"CHONKMLX_MLX_CACHE_LIMIT_MB={DEFAULT_MLX_CACHE_LIMIT_MB}",
+            env_example)
 
     def test_access_log_timing_fields(self):
         usage = {"prompt_tokens": 100, "completion_tokens": 50,

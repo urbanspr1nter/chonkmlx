@@ -31,6 +31,20 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   and port closed + ~4s settle restored TP2. TODO: add Engine fail-fast when
   `MLX_RANK`/JACCL env is present but group size <= 1.
 
+### Memory-pressure crash mitigation (Dec 27 2026 morning)
+- Overnight TP2 session at ~700K context / 41-44 images crashed rank1 at
+  03:09:47 while starting a new-image request: rank1 footprint 92.5 GiB
+  (peak 106.1 GiB), swap 6.36/7.17 GiB; rank0 MLX active ~56 GiB + cache
+  ~19.6 GiB. Root contributors: MLX buffer cache uncapped at default so
+  active+cache sat at gc_limit (~75.6 GiB), plus TP control exchange
+  (`SchedulerClient._tp_exchange`) used `mx.distributed.all_gather(...).tolist()`
+  on multi-hundred-MB pickled image payloads, creating multi-GiB Python-int
+  lists per image request.
+- Fix: default `DEFAULT_MLX_CACHE_LIMIT_MB = 2048` applied before Engine load
+  (overridable via `--mlx-cache-limit-mb`/`CHONKMLX_MLX_CACHE_LIMIT_MB`, 0
+  disables), exposed in budget/health; `_tp_exchange` converts gathered uint32
+  buffer directly via NumPy without `.tolist()`; env example and tests updated.
+
 ### Prefix-cache metadata / working-set budget fix (resolved)
 - New `PagedPrefixCache` accounting: separate page budget + metadata budget
   (`page_used_mb`, `metadata_used_mb`, `used_mb`, budgets); charges GDP/conv

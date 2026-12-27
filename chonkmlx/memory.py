@@ -23,6 +23,11 @@ GB = 1024 * MB
 # snapshots retain GDP/conv state arrays and token arrays outside the paged
 # pool; this fraction caps that overhead and is included in memory planning.
 DEFAULT_PREFIX_METADATA_FRAC = 0.15
+# Default cap for MLX's recycled Metal buffer cache.  Without an explicit cap
+# the allocator default lets cached buffers grow until active+cache reaches the
+# working-set GC limit (~74 GiB here), leaving too little headroom for Python,
+# images, TP control payloads, and the OS.
+DEFAULT_MLX_CACHE_LIMIT_MB = 2048
 # MLX's MetalAllocator sets gc_limit = 0.95 * recommendedMaxWorkingSetSize.
 MLX_GC_LIMIT_FRAC = 0.95
 # Keep planned active allocations below this fraction of the allocator GC
@@ -319,5 +324,7 @@ def format_budget_line(plan: dict) -> str:
         + (f" gc_limit={plan['gc_limit_mb']/1024:.1f}GB"
            f" safe_active={plan['safe_active_mb']/1024:.1f}GB"
            if plan.get("gc_limit_mb") else "")
+        + (f" cache_limit_mb={plan['mlx_cache_limit_mb']}"
+           if plan.get("mlx_cache_limit_mb") is not None else "")
         + (f" warnings={plan['warnings']}" if plan["warnings"] else "")
     )

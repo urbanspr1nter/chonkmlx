@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from .engine import Engine
+from .memory import DEFAULT_MLX_CACHE_LIMIT_MB
 from .sampling import SamplingParams
 from .server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
                            DEFAULT_MTP_ROUNDS_PER_STEP)
@@ -390,8 +391,8 @@ def cmd_serve(args):
         headroom_mb = _env_int("CHONKMLX_MEMORY_HEADROOM_MB", None) if hv else None
     cache_limit_mb = getattr(args, "mlx_cache_limit_mb", None)
     if cache_limit_mb is None:
-        cv = os.environ.get("CHONKMLX_MLX_CACHE_LIMIT_MB")
-        cache_limit_mb = _env_int("CHONKMLX_MLX_CACHE_LIMIT_MB", None) if cv else None
+        cache_limit_mb = _env_int(
+            "CHONKMLX_MLX_CACHE_LIMIT_MB", DEFAULT_MLX_CACHE_LIMIT_MB)
     max_model_len = args.max_model_len
     if max_model_len is None:
         mlenv = os.environ.get("CHONKMLX_MAX_MODEL_LEN")
@@ -600,8 +601,9 @@ def build_parser():
                    help="auto-budget safety headroom in MB (default: env "
                         "CHONKMLX_MEMORY_HEADROOM_MB or max(8192, 20%% of RAM))")
     s.add_argument("--mlx-cache-limit-mb", type=int, default=None,
-                   help="optional MLX allocator cache limit in MB (default: unset/env "
-                        "CHONKMLX_MLX_CACHE_LIMIT_MB)")
+                   help="MLX allocator recycled-buffer cache limit in MB (default: env "
+                        f"CHONKMLX_MLX_CACHE_LIMIT_MB or {DEFAULT_MLX_CACHE_LIMIT_MB}; "
+                        "0 disables caching)")
     s.add_argument("--max-body-mb", type=int, default=None,
                    help="maximum HTTP request body size in MB (default: env "
                         f"CHONKMLX_MAX_BODY_MB or {DEFAULT_MAX_BODY_MB})")

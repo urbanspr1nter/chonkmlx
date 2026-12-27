@@ -156,7 +156,11 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   GC limit, ~75/25 split with a one-session floor); their sum is the unified
   paged-pool byte capacity and a separate `prefix_metadata_mb` (15% of the pool
   budget) caps prefix snapshot GDP/conv state and token metadata. Explicit MB
-  values or `0` override, capped to the working-set safe limit with a warning
+  values or `0` override, capped to the working-set safe limit with a warning.
+  MLX's recycled Metal buffer cache is separately capped
+  (`--mlx-cache-limit-mb` / `CHONKMLX_MLX_CACHE_LIMIT_MB`, default 2048 MB;
+  `0` disables caching) so long multimodal sessions cannot accumulate tens of
+  GiB of cached buffers above the active working set
 - Request validation (`400`), oversized bodies (`413`, `--max-body-mb`, default 1024 MB), queue
   limits (`429`, `--max-queue`), timeouts (`--request-timeout`)
 - **Debug mode** (`--debug` / `CHONKMLX_DEBUG=1`): lightweight timing ring
