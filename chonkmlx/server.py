@@ -459,9 +459,11 @@ class SchedulerClient:
         }
 
     def diagnostics_snapshot(self, limit: int = 500):
+        health = {"status": "ok"}
+        health.update(self.stats())
         return {
             "captured_at": time.time(),
-            "health": self.stats(),
+            "health": health,
             "recent": self.timing.recent(limit),
         }
 

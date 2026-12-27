@@ -66,11 +66,21 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   and `/diagnostics.json` download, snapshot button (debug-only). Added
   `/diagnostics.json`; `/debug/recent` now works even without `--debug` while
   `/debug/snapshot` remains debug-only. Startup banner prints UI URL.
-- Validation so far: pure tests 26 (new `tests/test_dashboard.py`,
-  `test_debug_timing.py`, `test_metrics.py` debug metrics); MLX endpoint test
-  added to `tests/test_sse_keepalive_mlx.py` to run after server session / at
-  deployment. Not synced to Macs yet; live TP2 server continues untouched on
-  prior code.
+- Validation: pure tests 26 plus Mac MLX tests passed at deployment
+  (`tests.test_sse_keepalive_mlx` 4 incl debug endpoints, scheduler hardening 9,
+  MTP 12). Deployed to both Macs and restarted TP2 server with
+  `CHONKMLX_DEBUG=1` in `~/.chonkmlx/server.env` (backup:
+  `~/.chonkmlx/server.env.bak_predebug`). Startup prints rank debug log paths and
+  `📊 diagnostics UI: http://HOST:PORT/ui`. Verified live: `/ui` 200 (24 KB),
+  `/diagnostics.json` (tp2/status ok/recent), `/debug/snapshot` writes
+  `health.json/timing.json/system.txt/sample.txt` (~1.3s), text + image request
+  OK (image request instrumented 30 vision layers + prefill phases).
+- Deployment note: a too-fast restart once left distributed init at `tp_size=1`
+  (silent `strict=False` fallback -> full model/52 GB active/full-model planner
+  collapse). Clean kill + wait until no local/remote `tp2_server_entry.py` and
+  port closed + 4s settle restored normal TP2 (`tp_size=2`, pool 24.4 GB,
+  active ~50.8 GiB). Worth adding an Engine fail-fast guard when MLX_RANK/JACCL
+  env is present but group size <= 1.
 
 ## Current triage — TP2 fence degradation RECURRED on fixed lib (Dec 26 2026 ~17:45 PST)
 
