@@ -36,7 +36,7 @@ index 397fb6b..26886eb 100644
 @@ -162,16 +175,61 @@ std::string write_signature(
      index++;
    }
- 
+
 +  if (fuse_wait) {
 +    kernel_source += "  device volatile coherent(system) uint* __mlx_fence [[buffer(";
 +    kernel_source += std::to_string(index);
@@ -102,9 +102,9 @@ index 06162a9..148b104 100644
 --- a/mlx/backend/metal/custom_kernel.cpp
 +++ b/mlx/backend/metal/custom_kernel.cpp
 @@ -19,6 +19,26 @@ void CustomKernel::eval_gpu(
- 
+
    auto& s = stream();
- 
+
 +  auto& compute_encoder = metal::get_command_encoder(s);
 +  const auto [tx0, ty0, tz0] = threadgroup_;
 +  const auto [gx0, gy0, gz0] = grid_;
@@ -126,10 +126,10 @@ index 06162a9..148b104 100644
 +  }
 +
    std::vector<array> copies;
- 
+
    for (auto& out : outputs) {
 @@ -49,10 +69,23 @@ void CustomKernel::eval_gpu(
- 
+
    std::string lib_name =
        fmt::format("{}_{:x}_{}", name_, source_hash_, compile_options_);
 +  static const std::string wait_preamble = R"METAL(
@@ -157,7 +157,7 @@ index 06162a9..148b104 100644
 @@ -81,6 +114,31 @@ void CustomKernel::eval_gpu(
      index++;
    }
- 
+
 +  if (supports_wait) {
 +    if (has_pending_wait) {
 +      compute_encoder.register_output_array(*pending_wait.target);
@@ -192,7 +192,7 @@ index d837043..e533741 100644
 +++ b/mlx/backend/metal/device.h
 @@ -95,6 +95,14 @@ class MLX_API CommandEncoder {
    }
- 
+
    void barrier();
 +  struct PendingFenceWait {
 +    MTL::Buffer* buffer = nullptr;
@@ -213,7 +213,7 @@ index 16fcab7..7ab5b83 100644
  // Copyright © 2023-2024 Apple Inc.
  #include <memory>
 +#include <cstring>
- 
+
  #include "mlx/backend/gpu/eval.h"
  #include "mlx/backend/metal/device.h"
 @@ -30,6 +31,9 @@ void eval(array& arr, bool needs_fence) {
@@ -224,7 +224,7 @@ index 16fcab7..7ab5b83 100644
 +    encoder.flush_pending_fence_wait();
 +  }
    auto* command_buffer = encoder.get_command_buffer();
- 
+
    auto outputs = arr.outputs();
 @@ -94,6 +98,7 @@ void eval(array& arr, bool needs_fence) {
  void finalize(Stream s) {
@@ -235,10 +235,18 @@ index 16fcab7..7ab5b83 100644
    encoder.end_encoding();
    encoder.commit();
 diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
-index b371434..9c98679 100644
+index b371434..1c3995a 100644
 --- a/mlx/backend/metal/fence.cpp
 +++ b/mlx/backend/metal/fence.cpp
-@@ -57,7 +57,8 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+@@ -45,6 +45,7 @@ Fence::Fence(Stream stream) {
+ }
+
+ void Fence::wait(Stream stream, const array& x, uint32_t value) {
++  auto pool = metal::new_scoped_memory_pool();
+   auto& f = *static_cast<FenceImpl*>(fence_.get());
+
+   if (!f.use_fast) {
+@@ -57,7 +58,8 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
    if (stream.device == Device::cpu) {
      scheduler::enqueue(stream, [fence_ = fence_, value]() mutable {
        auto& f = *static_cast<FenceImpl*>(fence_.get());
@@ -248,31 +256,39 @@ index b371434..9c98679 100644
        }
      });
      return;
-@@ -67,15 +68,17 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+@@ -67,15 +69,17 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
    auto& compute_encoder = metal::get_command_encoder(stream);
    auto kernel = d.get_kernel("fence_wait");
- 
+
 +  // Spin waits must live in their own command encoder and wait on earlier
 +  // encoders (MLX PR #4689); keeping the wait in the same encoder can let it
 +  // start before earlier GPU work and deadlock/livelock the CPU/GPU fences.
    compute_encoder.end_encoding();
- 
+
 -  // Register outputs to ensure that no kernels which depends on the
 -  // output starts before this one is done
 +  // Register outputs to ensure that no kernels which depend on the output
 +  // start before this wait is done.
    compute_encoder.register_output_array(x);
- 
+
    MTL::Size kernel_dims = MTL::Size(1, 1, 1);
    compute_encoder.set_compute_pipeline_state(kernel);
 -
    compute_encoder.set_buffer(f.buffer(), 0);
    compute_encoder.set_bytes(value, 1);
    compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
-@@ -106,34 +109,113 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
+@@ -86,6 +90,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
+ }
+
+ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
++  auto pool = metal::new_scoped_memory_pool();
+   auto& f = *static_cast<FenceImpl*>(fence_.get());
+   f.count++;
+
+@@ -106,34 +111,113 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
    auto& d = metal::device(stream.device);
    auto& compute_encoder = metal::get_command_encoder(stream);
- 
+
 -  // Launch input visibility kernels
 -  if (cross_device) {
 -    auto kernel = d.get_kernel("input_coherent");
@@ -358,7 +374,7 @@ index b371434..9c98679 100644
 +    compute_encoder.set_bytes(f.count, 1);
 +    compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
    }
- 
+
 -  // Barrier on previous kernels
 -  compute_encoder.barrier();
 -
@@ -375,7 +391,7 @@ index b371434..9c98679 100644
        [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
    return f.count;
  }
- 
+
 +
 +void metal::CommandEncoder::flush_pending_fence_wait() {
 +  if (!pending_fence_wait.has_value()) {
@@ -410,7 +426,7 @@ index ee7e740..135d5e9 100644
 +++ b/mlx/scheduler.cpp
 @@ -62,19 +62,23 @@ struct StreamThread {
    }
- 
+
    void thread_fn() {
 +    std::vector<std::function<void()>> tasks;
      while (true) {
@@ -436,4 +452,4 @@ index ee7e740..135d5e9 100644
 +      tasks.clear();
      }
    }
- 
+

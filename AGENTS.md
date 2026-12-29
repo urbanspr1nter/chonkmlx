@@ -67,9 +67,9 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   `pool_budget_mb`; health/metrics expose new fields.
 - Reproduction validation: 13.55 MiB metadata/entry at TP2 (641 entries =
   8.48 GiB/rank unaccounted before fix); cache cliff confirmed at active >74 GiB
-  (493 MiB -> ~0 cache), but controlled short TP2 runs at 82 GiB active did not
-  reproduce the server's throughput collapse (~5x prefill slowdown), so the
-  fence/JACCL issue below is still considered open separately.
+  (493 MiB -> ~0 cache). The separate rank1 exit/rank0 hang issue below is now
+  root-caused to an MLX fast-synch autorelease leak plus swallowed worker
+  exception (see resolved issue below).
 - Tests passed: pure 26, paged 16, prefix 6, hardening 9, MTP 12, SSE 4.
 
 ### Debug mode + diagnostics UI (deployed, commit 726fa1e lineage)
@@ -95,51 +95,60 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   (~24 KB), live request MTP rounds ~13.4 ms / 2-3 tokens per round with no slow
   events. Mac tests: SSE debug endpoints 4, hardening 9, MTP 12, pure 26.
 
-## Open issue — intermittent TP2 fence/JACCL degradation (not root-caused)
+## Resolved issue — TP2 memory growth / silent rank1 exit / rank0 hang
 
-### Evidence from Dec 26 recurrence
-- Earlier recurrence on fixed lib `e34a662` (restored isolated `Fence::wait`
-  spin-wait encoder, wait-fusion inert, md5
-  `b887ecf56453f48ba74ac6fa0e5f3fd0`): after ~6.5 h / ~645 requests / 528k solo
-  tokens decode decayed from ~130-190 to 30-120 tok/s, then 310 s timeout;
-  prefill crawled ~550 tok/s vs ~3,000 normal. Captured evidence remains on the
-  Macs under `/tmp/degraded_*`, `/tmp/sample_degraded_mac*`, `/tmp/sample_now_pref.txt`.
-- Both rank samples: main eval thread in `Scheduler::wait_for_capacity`; CPU
-  stream in `Fence::wait` CPU spin + JACCL `all_reduce`/`all_sum`; Metal
-  `IOGPUCommandQueueSubmitCommandBuffers` blocked.
-- Memory was high at that point (active ~80.2 GiB > GC limit 73.9 GiB) and
-  prefix metadata leak was real (fixed above), but controlled memory-only
-  reproduction did not reproduce throughput collapse. Treat fence/JACCL as
-  still open.
-- **Image-path lead:** user observed stalls tend to appear when the engine has
-  to read/encode an image; both earlier harness stalls (turn6 step64 300 s
-  timeout; turn7 step40 ~217 chunks over 611 s) followed image-bearing tool
-  results. New debug instrumentation distinguishes `vision` vs `prefill` phase
-  and logs per-layer vision timing; watch for TP2 vision collective/fence
-  ordering issues next.
-
-### Next steps
-1. On any recurrence, use live `/ui`, copy/download `/diagnostics.json`, and
-   `/debug/snapshot` (or rely on auto stall capture) BEFORE killing; inspect
-   whether stuck in `vision` vs `prefill`/`mtp_round` and compare rank logs.
-2. If memory is cleared and stall still shows fence/JACCL signature, A/B libmlx
-   variants: stock `Fence::update` (revert fused coherent_update), revert
-   `scheduler.cpp` task batching, stock MLX 0.33 with fast-synch 0/1.
-3. Add Engine fail-fast guard for distributed env with group size <=1.
-4. Test multimodal TP2 paths directly (image prefill/prefix/restore) and
-   reproduce with long TP2 soak + image requests.
+### Dec 29 2026 diagnosis (fixed)
+- Overnight server ran ~41 h / 5,138 requests / 3.06M solo tokens. Rank1 was
+  sampled at 06:16:58 with **109.8 GiB process footprint** while MLX reported
+  only **60.2 GB active + 1.94 GB cache**; system free memory ~2.7 GB.
+  Rank1's Python process exited (`proc_exit`) at 06:17:16; its scheduler worker
+  had raised an exception that `_worker` caught and logged nowhere; `serve()`
+  exited code 0 on rank1, so `mlx.launch` left rank0 running and rank0 hung
+  forever in `jaccl::MeshGroup::all_sum`. Pi saw a 329 s request timeout.
+- **Leak root cause:** with `MLX_METAL_FAST_SYNCH=1`, MLX 0.33
+  `Fence::wait`/`Fence::update` created autoreleased Metal compute-context
+  objects outside an autorelease pool. `heap` showed ~1.15M
+  `AGXG17XFamilyComputeContext` objects (160 B each) after ~15k generated
+  tokens; direct TP2 engine test leaked 9,138 contexts for 64 tokens
+  (~143/token). No leak with `MLX_METAL_FAST_SYNCH=0`, no leak in single-node,
+  and the **stock MLX 0.33 dylib leaked identically** (so not caused by our
+  fused `coherent_update` / scheduler batching patch). The leaked context/CPU
+  heap grew ~1.2 GB/h, eventually exhausting memory and causing the rank1
+  Metal allocation failure.
+- **Fix 1 (MLX patch):** add `auto pool = metal::new_scoped_memory_pool();`
+  at the start of `Fence::wait` and `Fence::update` in
+  `scripts/mlx_0.33_fence_fast_synch.patch`; rebuilt libmlx md5
+  `47a1c8615a61b2c301d60c2ab255596a`, deployed to both Macs.
+  Verified direct TP2 engine: baseline contexts 0, delta 0 for 64 tokens;
+  server stress (2 x 100 requests x 16 tokens) left compute-context count 0,
+  Malloc Small steady (~72 MB), footprint steady ~54 GB. Performance unchanged
+  in direct test (~2.95 s vs ~2.96 s).
+- **Fix 2 (server, commit `e42e90a`):** `SchedulerClient._worker` logs and
+  records exceptions; TP control-loop step errors set error and break; rank1
+  `serve()` re-raises worker errors (nonzero exit so `mlx.launch` kills rank0);
+  rank0 worker-death watcher shuts HTTP down and raises. Added tests in
+  `tests/test_sse_keepalive_mlx.py` (worker exception logging) and
+  `tests/test_memory_budget.py`.
+- **Fix 3 (earlier, `2cac69d`):** default 2 GiB MLX buffer cache cap and
+  direct NumPy TP payload conversion (no `all_gather(...).tolist()`).
+- Evidence archived at `/tmp/tp2_fence_hang_20261229/` (stall snapshots,
+  samples, debug logs). Current expected libmlx md5 is
+  `47a1c8615a61b2c301d60c2ab255596a`.
 
 ### Rebuild infrastructure (on head Mac)
-- Source `/tmp/mlx-033` = MLX v0.33.0 + fence.cpp fix + local build hacks
-  (forces `MLX_METAL_VERSION=400`, skips metallib build, header scanner
-  `/tmp/mlx-033/mlx_scan_headers.py`); build dir `/tmp/mlx-build-shared`;
-  tools `/tmp/mlxtools/venv/bin/{cmake,ninja}`; shared lib deploy path
+- Source `/tmp/mlx-033` = MLX v0.33.0 + `scripts/mlx_0.33_fence_fast_synch.patch`
+  + local build hacks (forces `MLX_METAL_VERSION=400`, skips metallib build,
+  header scanner `/tmp/mlx-033/mlx_scan_headers.py`); build dir
+  `/tmp/mlx-build-shared`; tools `/tmp/mlxtools/venv/bin/{cmake,ninja}`;
+  shared lib deploy path
   `~/.chonkmlx/venv/lib/python3.12/site-packages/mlx/lib/libmlx.dylib` on both
-  Macs; backups `/tmp/libmlx.dylib.orig` (old PendingFenceWait lib) and
-  `/tmp/libmlx.dylib.fixed_wait_only`; patch `scripts/mlx_0.33_fence_fast_synch.patch`;
-  stress `/tmp/mtp_tp2_stress.py`, hostfile `/tmp/hostfile_jaccl_nofast.json`.
+  Macs; backups `/tmp/libmlx_before_stocktest.dylib` (previous patched
+  b887...), `/tmp/libmlx_stock_test.dylib` (stock 0.33); stress
+  `/tmp/leak_engine_test.py`, `/tmp/stress_http2.py`,
+  `/tmp/mtp_tp2_stress.py`, hostfile `/tmp/hostfile_jaccl_nofast.json`.
 - Earlier incident harness transcript (scratch outside repo) confirmed two
-  incidents and prompted the image-lead instrumentation.
+  earlier image-adjacent timeouts; keep debug instrumentation (`/ui`,
+  `/debug/snapshot`) for future runs.
 
 ### Earlier resolved fixes (do not regress)
 - **`<unk>` loop:** `dsa_topk_coop_t1` device-scope barriers/fences; non-finite
@@ -191,7 +200,7 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
 - **Runtime pins** (`pyproject.toml`): `mlx==0.33.0`, `numpy==2.5.5`,
   `pillow==13.0.0`, `opencv-python-headless==5.1.0.95`,
   `mistral_common==2.0.0rc1`. Tested patched `libmlx.dylib` md5
-  `b887ecf56453f48ba74ac6fa0e5f3fd0` (patch:
+  `47a1c8615a61b2c301d60c2ab255596a` (patch:
   `scripts/mlx_0.33_fence_fast_synch.patch`; stock MLX also runs).
   `scripts/check_runtime.py` verifies versions/checksum.
 

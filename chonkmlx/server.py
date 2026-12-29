@@ -28,8 +28,9 @@ from .debug import (TimingRing, capture_diagnostics, configure_logging,
                     default_debug_log_dir, resolve_debug_config,
                     start_debug_watcher)
 from .engine import Engine
-from .memory import (DEFAULT_MLX_CACHE_LIMIT_MB, format_budget_line,
-                      mlx_memory_report, resolve_budgets)
+from .memory import (apply_mlx_cache_limit, format_budget_line,
+                      mlx_memory_report, normalize_mlx_cache_limit_mb,
+                      resolve_budgets)
 from .metrics import ServerMetrics
 from .sampling import SamplingParams
 from .server_utils import (DEFAULT_MAX_BODY_MB, DEFAULT_MIN_P,
@@ -142,9 +143,8 @@ class SchedulerClient:
         self.use_mtp = bool(use_mtp)
         self.mtp_depth = int(mtp_depth)
         self.memory_headroom_mb = memory_headroom_mb
-        self.mlx_cache_limit_mb = (
-            DEFAULT_MLX_CACHE_LIMIT_MB if mlx_cache_limit_mb is None
-            else max(0, int(mlx_cache_limit_mb)))
+        self.mlx_cache_limit_mb = normalize_mlx_cache_limit_mb(
+            mlx_cache_limit_mb)
         self.log_json = bool(log_json)
         self.preserve_reasoning = bool(preserve_reasoning)
         self.debug_enabled = bool(debug)
@@ -176,17 +176,7 @@ class SchedulerClient:
             # Cap the MLX buffer cache BEFORE loading weights so warmup and
             # long-running servers cannot accumulate tens of GiB of recycled
             # Metal buffers above the active working set.
-            try:
-                set_limit = getattr(mx, "set_cache_limit", None)
-                if set_limit is None:
-                    set_limit = mx.metal.set_cache_limit
-                clear_cache = getattr(mx, "clear_cache", None)
-                if clear_cache is None:
-                    clear_cache = mx.metal.clear_cache
-                set_limit(int(self.mlx_cache_limit_mb) * 1024 * 1024)
-                clear_cache()
-            except Exception:
-                pass
+            apply_mlx_cache_limit(mx, self.mlx_cache_limit_mb)
             eng = Engine(self.weights_dir, self.tokenizer_path,
                          max_model_len=self.max_model_len, verbose=self.verbose,
                          use_mtp=(True if self.use_mtp else None),

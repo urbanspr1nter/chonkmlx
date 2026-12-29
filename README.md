@@ -269,7 +269,7 @@ chonkmlx tp2 --hostfile /tmp/hostfile_jaccl.json \
   `pyproject.toml` pins the tested dependency versions (`mlx==0.33.0`,
   `numpy==2.5.5`, `pillow==13.0.0`, `opencv-python-headless==5.1.0.95`,
   `mistral_common==2.0.0rc1`). The tested patched libmlx checksum is
-  `b887ecf56453f48ba74ac6fa0e5f3fd0`; run `python scripts/check_runtime.py`
+  `47a1c8615a61b2c301d60c2ab255596a`; run `python scripts/check_runtime.py`
   on a new Mac to verify versions/patch. A locally rebuilt patched dylib may
   have a different checksum; verify correctness/benchmarks then.
   Stock MLX also runs the engine (slower TP2).

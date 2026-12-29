@@ -90,14 +90,24 @@ Phase 12–13 improved TP2 by:
 - Phase 15 MLX wait-fusion marker on wide-residual kernels (TP-only via
   `K.set_wait_fusion`, stripped for single-node) to fuse CPU→GPU waits into the wide
   kernels' prologues.
-- **Stability correction (Dec 26 2026):** the deferred `PendingFenceWait` path could
-  place a GPU spin wait in the same command encoder as earlier work; under TP2/JACCL
-  this rarely caused a fence livelock (prefill stall, or decode collapsing to ~0.4
-  tok/s with rank 0 in `all_reduce`, rank 1 in `Fence::wait`, Metal submit blocked).
-  The patch now restores MLX's isolated spin-wait encoder (`end_encoding(true)`,
-  PR #4689); wait-fusion markers remain inert (the pending queue is empty). Fused
-  `coherent_update` and scheduler task batching are retained. New libmlx md5
-  `b887ecf56453f48ba74ac6fa0e5f3fd0`.
+- **Stability corrections (Dec 26-29 2026):** the deferred `PendingFenceWait` path
+  could place a GPU spin wait in the same command encoder as earlier work; under
+  TP2/JACCL this could stall (prefill stall or decode collapse with rank 0 in
+  `all_reduce`, rank 1 in `Fence::wait`, Metal submit blocked). The patch restores
+  MLX's isolated spin-wait encoder (`end_encoding(true)`, PR #4689); wait-fusion
+  markers remain inert (the pending queue is empty). Fused `coherent_update` and
+  scheduler task batching are retained.
+  A second issue found Dec 29: under `MLX_METAL_FAST_SYNCH=1`, MLX 0.33
+  `Fence::wait`/`Fence::update` created autoreleased Metal objects outside any
+  autorelease pool. This leaked ~10 KiB of `AGXG17XFamilyComputeContext` objects
+  per generated token in TP2 (60-143 contexts/token; process footprint grew from
+  ~54 GB to ~110 GB over ~41 h, with active MLX memory flat), eventually causing a
+  Metal allocation failure in the scheduler worker. Adding
+  `auto pool = metal::new_scoped_memory_pool();` at the top of both functions
+  eliminated the leak (baseline and delta compute-context count 0; footprint
+  stable over repeated TP2 stress). Worker exceptions are now logged and
+  propagated instead of silently exiting rank 1 while rank 0 waits in JACCL.
+  Current libmlx md5 `47a1c8615a61b2c301d60c2ab255596a`.
 - Lazy-weight compile guard (`Model._materialize_weights`) so T=1-first compiles don't
   hit a ~51 ms/token lazy-Load slow path.
 - Phase 16: GPU categorical sampling (`mx.random.categorical`, GPU min_p/top_p/top_k;
