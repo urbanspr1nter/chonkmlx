@@ -150,6 +150,30 @@ class SSEKeepaliveTest(unittest.TestCase):
              srv.resolve_budgets, srv.format_budget_line,
              srv.mlx_memory_report) = saved
 
+    def test_scheduler_worker_failure_is_logged(self):
+        import chonkmlx.server as srv
+
+        class BoomEngine:
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError("engine boom")
+
+        saved = (srv.Engine, srv.apply_mlx_cache_limit)
+        try:
+            srv.Engine = BoomEngine
+            srv.apply_mlx_cache_limit = lambda *a, **k: True
+            with self.assertLogs("chonkmlx", level="ERROR") as cm:
+                client = srv.SchedulerClient(
+                    "dummy", None, None, False, 1,
+                    prefix_cache_mb=0, max_kv_mb=0)
+                with self.assertRaises(RuntimeError):
+                    client.wait_ready()
+                client.stop()
+                client.thread.join(timeout=2)
+            self.assertTrue(any("engine boom" in line for line in cm.output))
+            self.assertIsInstance(client.error, RuntimeError)
+        finally:
+            srv.Engine, srv.apply_mlx_cache_limit = saved
+
     def test_benign_disconnect_errors_are_quiet(self):
         from chonkmlx.server import ChonkHTTPServer
         srv = ChonkHTTPServer.__new__(ChonkHTTPServer)

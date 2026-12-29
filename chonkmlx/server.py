@@ -253,6 +253,10 @@ class SchedulerClient:
                     self._refresh_memory()
         except BaseException as e:
             self.error = e
+            try:
+                log.exception("scheduler worker failed: %s", e)
+            except Exception:
+                traceback.print_exc()
             self.ready.set()
 
     def _refresh_memory(self):
@@ -375,8 +379,11 @@ class SchedulerClient:
                 except Exception as e:
                     traceback.print_exc()
                     self._fail_all(sch, e)
-                    if rank == 0:
-                        self.stop_event.set()
+                    # Surface the failure instead of silently spinning on a
+                    # dead peer/stream; main thread exits nonzero.
+                    self.error = e
+                    self.stop_event.set()
+                    break
             else:
                 time.sleep(0.001)
             if time.monotonic() - self._last_mem_refresh > 2.0:
@@ -1240,6 +1247,10 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
         finally:
             client.stop()
             client.thread.join(timeout=5.0)
+        if client.error is not None:
+            log.error("rank %s scheduler failed: %s",
+                      client._tp_rank, client.error, exc_info=client.error)
+            raise client.error
         return
     model_name = os.environ.get("CHONKMLX_MODEL_NAME", "NemoChonk-Nano-95B-A7B-Preview")
     if threading.current_thread() is threading.main_thread():
@@ -1273,6 +1284,22 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
     print(f"📊 diagnostics UI: http://{host}:{port}/ui", flush=True)
     print(f"✅ ChonkMLX server ready to receive requests at http://{host}:{port} "
           f"(model={model_name})", flush=True)
+
+    def _watch_worker():
+        client.thread.join()
+        if client.error is not None:
+            try:
+                log.error("scheduler worker failed: %s", client.error,
+                          exc_info=client.error)
+            except Exception:
+                traceback.print_exc()
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+
+    threading.Thread(target=_watch_worker, name="chonkmlx-worker-watch",
+                     daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1281,3 +1308,5 @@ def serve(weights_dir, tokenizer_path=None, host="127.0.0.1", port=8000,
         client.stop()
         client.thread.join(timeout=5)
         httpd.server_close()
+    if client.error is not None:
+        raise client.error
