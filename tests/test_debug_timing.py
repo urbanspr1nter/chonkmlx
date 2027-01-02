@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from chonkmlx.debug import (TimingRing, capture_diagnostics,
+from chonkmlx.debug import (DecodeAccumulator, TimingRing, capture_diagnostics,
                             configure_logging, resolve_debug_config)
 
 
@@ -47,6 +47,28 @@ class DebugTimingTest(unittest.TestCase):
         self.assertLess(r.summary()["last_progress_age_s"], 1.0)
         r.set_busy(False)
         self.assertFalse(r.summary()["busy"])
+
+    def test_decode_accumulator_windows_and_flush(self):
+        acc = DecodeAccumulator(1.0)
+        self.assertIsNone(acc.add(0.0, 4, 4))
+        self.assertIsNone(acc.add(0.4, 4, 4))
+        ev = acc.add(1.0, 4, 4)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["window_ms"], 1000.0)
+        self.assertEqual(ev["tokens"], 12)
+        self.assertEqual(ev["steps"], 3)
+        self.assertEqual(ev["active"], 4)
+        self.assertEqual(ev["tok_s"], 12.0)
+        self.assertEqual(ev["per_req_tok_s"], 3.0)
+        self.assertEqual(ev["ms_per_step"], 333.33)
+        self.assertFalse(acc.pending)
+        self.assertIsNone(acc.flush(1.1))
+        acc.add(2.0, 2, 2)
+        ev2 = acc.flush(2.5)
+        self.assertEqual(ev2["tokens"], 2)
+        self.assertEqual(ev2["window_ms"], 500.0)
+        self.assertEqual(ev2["tok_s"], 4.0)
+        self.assertFalse(acc.pending)
 
     def test_resolve_debug_config_env_and_flags(self):
         with tempfile.TemporaryDirectory() as td:

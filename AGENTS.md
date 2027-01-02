@@ -83,7 +83,8 @@ Concise handoff for continuing work. Detailed history/benchmarks live in
   Console keeps requested level; file gets DEBUG.
 - Instrumentation (`chonkmlx/batching.py`): ring events `submit`, `image_init`,
   `prefill_start`, `prefill_done`, phases `vision`, `prefill`, `prefill_batch`,
-  `mtp_round`, `step`/`step_start`; `prefill_progress` includes `phase`
+  `decode` (1s aggregate of regular batched decode token rate), `mtp_round`,
+  `step`/`step_start`; `prefill_progress` includes `phase`
   (`vision`/`prefill`), `images`, `vision_layers_done/total`.
 - Endpoints: `/health.debug.timing`, `/metrics` debug/ring/step/phase/slow/image
   series, `/debug/recent?limit=N`, `/diagnostics.json`, `/debug/snapshot`

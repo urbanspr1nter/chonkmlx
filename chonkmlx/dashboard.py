@@ -134,6 +134,7 @@ footer{margin:4px 0 0;font:10px var(--mono);color:var(--mut);display:flex;gap:8p
   <section class="card" id="activity">
     <h2>Current activity</h2>
     <div class="row"><span>prefilling / queued</span><span id="prefill_count">–</span></div>
+    <div class="row"><span>decode window</span><span id="decode_rate">–</span></div>
     <div id="prefills" class="list"></div>
     <div class="hr"></div>
     <h2>MTP</h2>
@@ -171,6 +172,7 @@ footer{margin:4px 0 0;font:10px var(--mono);color:var(--mut);display:flex;gap:8p
       <option value="vision">vision</option>
       <option value="prefill">prefill</option>
       <option value="mtp">MTP</option>
+      <option value="decode">decode</option>
       <option value="step">steps</option>
     </select>
     <label class="chk"><input type="checkbox" id="evslow">slow only</label>
@@ -229,6 +231,13 @@ function renderMemory(h){
 function renderActivity(h){
   const progs=h.prefill_progress||[];
   setT('prefill_count',`${progs.length} / ${fmtInt(h.queued)} (queue max ${fmtInt(h.max_queue)})`);
+  const lastDec=[...lastRecent].reverse().find(e=>e.event==='decode');
+  if(lastDec){
+    const ts=num(lastDec.tok_s), ps=num(lastDec.per_req_tok_s);
+    setT('decode_rate',`${ts!=null?ts.toFixed(1):'–'} tok/s agg${ps!=null?` · ${ps.toFixed(1)}/req`:''} · ${fmtInt(lastDec.tokens)} tok / ${fmtInt(lastDec.steps)} steps · ${fmtInt(lastDec.active)} active`);
+  }else{
+    setT('decode_rate',h.active?`${fmtInt(h.active)} active · no completed window yet`:'–');
+  }
   const box=$('prefills');
   if(!progs.length){
     box.innerHTML=`<div class="muted">${h.active?`${h.active} active decode request(s)`:'no prefilling · idle'}</div>`;
@@ -323,6 +332,7 @@ function evKind(e){
   if(e.event==='image_init'||ph==='vision'||(e.images&&e.images>0))return 'image';
   if((e.event||'').startsWith('prefill')||ph==='prefill'||ph==='prefill_batch')return 'prefill';
   if(ph==='mtp_round')return 'mtp';
+  if(e.event==='decode')return 'decode';
   if(e.event==='step'||e.event==='step_start')return 'step';
   return 'other';
 }
@@ -341,6 +351,8 @@ function renderEvents(){
       const k=evKind(e); if(k!=='prefill')continue;
     }else if(kind==='mtp'){
       if(evKind(e)!=='mtp')continue;
+    }else if(kind==='decode'){
+      if(evKind(e)!=='decode')continue;
     }else if(kind==='step'){
       if(evKind(e)!=='step')continue;
     }

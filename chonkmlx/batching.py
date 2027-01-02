@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
-from .debug import TimingRing
+from .debug import DecodeAccumulator, TimingRing
 from .engine import Engine, GenerationOutput, _extract_thinking
 from .memory import DEFAULT_PREFIX_METADATA_FRAC
 from .model import BatchSession, Session
@@ -141,6 +141,9 @@ class ContinuousBatchScheduler:
                  debug: bool = False):
         self.engine = engine
         self.timing = timing if timing is not None else TimingRing()
+        self._decode_acc = DecodeAccumulator(1.0)
+        self._decode_tokens_step = 0
+        self._decode_active_step = 0
         self.debug = bool(debug)
         self.max_batch = max(1, int(max_batch))
         self.prefill_batch_tokens = max(1, int(prefill_batch_tokens))
@@ -1380,6 +1383,8 @@ class ContinuousBatchScheduler:
         """
         t0 = time.perf_counter()
         self.timing.set_busy(True)
+        self._decode_tokens_step = 0
+        self._decode_active_step = 0
         self.timing.record(
             "step_start", active=len(self.active), queued=len(self.pending),
             prefilling=len(self.prefilling))
@@ -1396,6 +1401,16 @@ class ContinuousBatchScheduler:
                 "step", duration_ms=round(elapsed_ms, 2), active_after=n,
                 active=len(self.active), queued=len(self.pending),
                 prefilling=len(self.prefilling), slow=elapsed_ms >= 1000.0)
+            now = time.perf_counter()
+            dec_ev = None
+            if self._decode_tokens_step > 0:
+                dec_ev = self._decode_acc.add(
+                    now, self._decode_tokens_step,
+                    self._decode_active_step or max(1, n))
+            elif self._decode_acc.pending:
+                dec_ev = self._decode_acc.flush(now)
+            if dec_ev is not None:
+                self._timing_event("decode", **dec_ev)
             self.timing.mark_progress()
             self.timing.set_busy(bool(self.has_work()))
 
@@ -1466,6 +1481,7 @@ class ContinuousBatchScheduler:
                 req.logits_row = self.engine.model.logits(hidden, out_fp32=False)[0]
 
         reqs = list(self.active)
+        self._decode_active_step = max(self._decode_active_step, len(reqs))
         cached_full = (
             self._last_logits
             if (self._last_logits is not None and self._last_logits_reqs is not None
@@ -1489,6 +1505,7 @@ class ContinuousBatchScheduler:
                 self._finish(req)
                 continue
             req.generated.append(token)
+            self._decode_tokens_step += 1
             if req.params.logprobs:
                 req.logprobs.append({
                     "token": self.engine.tokenizer.decode([token]),
@@ -1670,6 +1687,7 @@ class ContinuousBatchScheduler:
                     raise RuntimeError("missing hidden state before decode")
                 req.logits_row = engine.model.logits(hidden, out_fp32=False)[0]
         reqs = list(self.active)
+        self._decode_active_step = max(self._decode_active_step, len(reqs))
         if (self._last_logits is not None
                 and self._last_logits_reqs is not None
                 and len(self._last_logits_reqs) == len(reqs)
@@ -1701,6 +1719,7 @@ class ContinuousBatchScheduler:
                     codes[i] = 0
                     continue
                 req.generated.append(token)
+                self._decode_tokens_step += 1
                 if req.params.logprobs:
                     req.logprobs.append({
                         "token": engine.tokenizer.decode([token]),
@@ -1739,6 +1758,7 @@ class ContinuousBatchScheduler:
                 else:
                     req.feed_token = code - 1
                     req.generated.append(code - 1)
+                    self._decode_tokens_step += 1
                     remaining.append(req)
         self.active = remaining
         if not self.active:

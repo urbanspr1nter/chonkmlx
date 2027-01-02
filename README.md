@@ -170,7 +170,7 @@ Supported endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
   opt-in non-destructive stall snapshots (`/debug/snapshot` and automatic after
   `--debug-stall-s`, default 30s). Dense self-contained diagnostics UI at
   `/ui` (alias `/dashboard`) with memory/pool gauges, prefill/vision/MTP/phase
-  timings, recent events with filters, copy/download `/diagnostics.json`, and
+  timings, recent events with filters, aggregate 1s decode-window rate/tokens, copy/download `/diagnostics.json`, and
   one-click snapshot; the timing ring/recent UI works even without `--debug`.
 - Defaults for omitted fields: `--default-reasoning-effort`,
   `--default-max-tokens` (`0`/unset = no completion cap, remaining context),

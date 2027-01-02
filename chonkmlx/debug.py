@@ -119,6 +119,62 @@ def _dur_stats(durs):
     }
 
 
+class DecodeAccumulator:
+    """Aggregate batched decode progress into one event per ~1s window."""
+
+    def __init__(self, interval_s: float = 1.0):
+        self.interval_s = max(0.05, float(interval_s))
+        self.start = None
+        self.tokens = 0
+        self.steps = 0
+        self.active = 0
+
+    @property
+    def pending(self) -> bool:
+        return self.tokens > 0
+
+    def add(self, now: float, tokens: int, active: int, steps: int = 1):
+        tokens = int(tokens)
+        if tokens <= 0:
+            return None
+        if self.start is None:
+            self.start = float(now)
+        self.tokens += tokens
+        self.steps += max(1, int(steps))
+        self.active = max(self.active, int(active))
+        elapsed = float(now) - self.start
+        if elapsed < self.interval_s:
+            return None
+        return self._take(elapsed)
+
+    def flush(self, now: float):
+        if self.tokens <= 0:
+            return None
+        elapsed = max(float(now) - float(self.start if self.start is not None
+                                        else now), 1e-6)
+        return self._take(elapsed)
+
+    def _take(self, elapsed: float):
+        tokens = max(0, self.tokens)
+        steps = max(1, self.steps)
+        active = max(1, self.active)
+        ev = {
+            "window_ms": round(elapsed * 1000.0, 2),
+            "active": active,
+            "tokens": tokens,
+            "steps": steps,
+            "tok_s": round(tokens / elapsed, 1) if elapsed > 0 else 0.0,
+            "per_req_tok_s": (round(tokens / elapsed / active, 1)
+                              if elapsed > 0 else 0.0),
+            "ms_per_step": round(elapsed * 1000.0 / steps, 2),
+        }
+        self.start = None
+        self.tokens = 0
+        self.steps = 0
+        self.active = 0
+        return ev
+
+
 class TimingRing:
     """Thread-safe bounded event ring with cheap aggregates for /metrics."""
 

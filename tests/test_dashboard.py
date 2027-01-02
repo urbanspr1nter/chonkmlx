@@ -17,8 +17,10 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("ChonkMLX diagnostics", html)
         for marker in ('id="mem"', 'id="activity"', 'id="timing"',
                        'id="debug"', 'id="evbody"', 'id="copy"',
-                       'id="snap"', 'id="evkind"', 'id="evslow"'):
+                       'id="snap"', 'id="evkind"', 'id="evslow"',
+                       'id="decode_rate"', 'option value="decode"'):
             self.assertIn(marker, html)
+        self.assertIn("event==='decode'", html)
         self.assertIn("fetchJSON('/health')", html)
         self.assertIn("fetchJSON('/debug/recent?limit=300')", html)
         self.assertIn("/diagnostics.json", html)
